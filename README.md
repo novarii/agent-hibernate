@@ -176,6 +176,29 @@ json|rpc` and the `pi install`/`config`/... subcommands run pi directly.
 pi has no hook for its built-in pickers (`/model`, `/resume`, `/tree`), so one
 left open doesn't hold the session awake; closing it loses nothing.
 
+## agy
+
+The same wrapper hibernates [agy](https://antigravity.google), the Antigravity
+CLI (~250 MB each). Where agy is installed, `install` also puts an `agy` shim
+next to the others; `claude-hibernate agy [args]` does the same without it.
+
+agy needs no extension: it reports its own state over OSC 7501 on the
+terminal the wrapper owns (the wrapper sets `AGY_CLI_OSC7501=on`), and holds
+a lock file for the conversation it shows, which follows `/resume`. It stays
+awake while:
+
+- agy reports working, which includes waiting on its background tasks and
+  subagents, or waiting on you (a permission prompt, plan approval, a question)
+- a command it started is still running, or a picker or dialog covers the prompt
+- `--remote-control` is on
+
+Waking runs `agy --conversation=<id>` with your original flags, minus the
+conversation pickers and initial prompt, and in the permission mode the
+footer showed (`auto`, `plan`, `accept-edits`), so a mode switched with
+shift+tab survives a sleep. agy has no way to fill its prompt, so an unsent
+draft is read off the screen and pasted back on wake. `-p`, `--remote-agent`
+and the `agy conversations`/`mcp`/... subcommands run agy directly.
+
 ## herdr plugin
 
 In [herdr](https://herdr.dev), install it as a plugin instead (needs `cargo`):

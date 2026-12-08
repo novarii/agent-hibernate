@@ -1,10 +1,11 @@
-//! claude-hibernate: free the memory of idle Claude Code (and pi) sessions.
+//! claude-hibernate: free the memory of idle Claude Code (and pi, agy) sessions.
 //!
-//! Invoked through a `claude` or `pi` symlink it is the shim: interactive
+//! Invoked through a `claude`, `pi` or `agy` symlink it is the shim: interactive
 //! sessions run under the hibernating wrapper, everything else execs the real
 //! program.
 //! Invoked as `claude-hibernate` it is the management CLI.
 
+mod agy;
 mod args;
 mod detect;
 mod draft;
@@ -30,12 +31,14 @@ usage:
   claude-hibernate run [args...]     same, without the shim
   pi [args...]                       via the `pi` shim: the same for pi sessions
   claude-hibernate pi [args...]      same, without the shim
+  agy [args...]                      via the `agy` shim: the same for agy (Antigravity CLI)
+  claude-hibernate agy [args...]     same, without the shim
   claude-hibernate status [--json|--watch]  wrapped sessions, their state and memory
   claude-hibernate sleep <pid|id|pane|--current|all>  hibernate now (if nothing holds it awake)
   claude-hibernate wake <pid|id|pane|--current|all>   resume a hibernated session
   claude-hibernate migrate [--dry-run|--confirm] [--only PANE...] [--exclude PANE...]
                                      move claude agents already running in herdr panes under the wrapper
-  claude-hibernate install [--write-rc]  put the `claude` (and `pi`) shims on PATH
+  claude-hibernate install [--write-rc]  put the `claude` (and `pi`, `agy`) shims on PATH
   claude-hibernate uninstall
   claude-hibernate config            show the effective config
 ";
@@ -62,6 +65,17 @@ fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
     session::Session::new(session::Agent::Pi, real, args)?.run()
 }
 
+fn agy_shim(args: Vec<String>) -> anyhow::Result<i32> {
+    let cfg = state::Config::load();
+    let real = args::find_real_agy(cfg.real_agy.as_deref(), args::Wait::ForUpdate)
+        .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `agy` not found (set real_agy in {})", state::config_path().display()))?;
+    if !agy::wants_wrapping(&args) {
+        let err = retry::exec(std::process::Command::new(&real).arg0("agy").args(&args));
+        anyhow::bail!("exec {}: {err}", real.display());
+    }
+    session::Session::new(session::Agent::Agy, real, args)?.run()
+}
+
 fn main() {
     let mut argv = std::env::args();
     let argv0 = argv.next().unwrap_or_default();
@@ -72,11 +86,14 @@ fn main() {
         shim(rest)
     } else if invoked_as == "pi" {
         pi_shim(rest)
+    } else if invoked_as == "agy" {
+        agy_shim(rest)
     } else {
         let (cmd, tail) = rest.split_first().map(|(c, t)| (c.as_str(), t.to_vec())).unwrap_or(("", vec![]));
         match cmd {
             "run" => shim(tail),
             "pi" => pi_shim(tail),
+            "agy" => agy_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
             "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),
             "__detect" => {

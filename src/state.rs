@@ -61,6 +61,8 @@ pub struct Config {
     pub real_claude: Option<String>,
     /// The real pi binary; found on PATH when unset.
     pub real_pi: Option<String>,
+    /// The real agy binary; found on PATH when unset.
+    pub real_agy: Option<String>,
     /// Compact a big sleeping conversation before its prompt cache expires,
     /// as Claude does to an idle one it still has open.
     pub compact_while_asleep: bool,
@@ -71,7 +73,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { idle_minutes: 30.0, enabled: true, exclude_dirs: vec![], real_claude: None, real_pi: None, compact_while_asleep: true, sleep_with_draft: true }
+        Self { idle_minutes: 30.0, enabled: true, exclude_dirs: vec![], real_claude: None, real_pi: None, real_agy: None, compact_while_asleep: true, sleep_with_draft: true }
     }
 }
 
@@ -154,7 +156,7 @@ impl HookState {
 #[serde(default)]
 pub struct Status {
     pub pid: u32,
-    /// "claude" or "pi"; empty in files written before pi support (claude).
+    /// "claude", "pi" or "agy"; empty in files written before pi support (claude).
     pub agent: String,
     pub cwd: String,
     pub session_id: Option<String>,

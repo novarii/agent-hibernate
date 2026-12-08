@@ -11,6 +11,9 @@
 //! pi runs under the same wrapper. Its state comes from the extension in
 //! pi.rs instead of Claude's hooks and screen rules, and it resumes with
 //! `pi --session <file>`.
+//!
+//! agy (the Antigravity CLI) reports its own state over OSC 7501 on the
+//! terminal we own; see agy.rs. It resumes with `agy --conversation=<id>`.
 
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
@@ -34,7 +37,7 @@ use nix::unistd::Pid;
 
 use crate::state::{Config, HookState, Status, now};
 use crate::pi::{self, PiState};
-use crate::{args, compact, detect, draft, herdr, hook};
+use crate::{agy, args, compact, detect, draft, herdr, hook};
 
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
 nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
@@ -105,15 +108,23 @@ mod report_tests {
     }
 }
 
-/// Keeps the window title claude sets (OSC 0/2); vt100 reports it by callback.
+/// Keeps the window title claude sets (OSC 0/2) and the last state agy
+/// reported (OSC 7501); vt100 reports both by callback.
 #[derive(Default)]
 struct TitleCb {
     title: String,
+    agy: Option<agy::Report>,
 }
 
 impl vt100::Callbacks for TitleCb {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let Some(r) = agy::Report::parse(params) {
+            self.agy = Some(r);
+        }
     }
 }
 
@@ -130,6 +141,7 @@ fn new_parser(ws: &Winsize) -> vt100::Parser<TitleCb> {
 pub enum Agent {
     Claude,
     Pi,
+    Agy,
 }
 
 impl Agent {
@@ -137,6 +149,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Pi => "pi",
+            Agent::Agy => "agy",
         }
     }
 }
@@ -243,6 +256,13 @@ pub struct Session {
     /// went to sleep, and the last activity the extension reported.
     pi_resume: Option<(String, PathBuf)>,
     pi_seen_event: f64,
+    /// agy: the conversation and permission mode to resume, read when it
+    /// went to sleep; the conversation's title; when the open conversation
+    /// was last looked up.
+    agy_resume: Option<(String, Option<String>)>,
+    agy_title: Option<(String, String)>,
+    agy_checked: Option<Instant>,
+    agy_title_at: Option<Instant>,
     /// Unsent text the prompt held when the session went to sleep: shown on
     /// the sleep screen and put back on wake.
     draft: Option<String>,
@@ -347,6 +367,10 @@ impl Session {
             resume_mode: None,
             pi_resume: None,
             pi_seen_event: 0.0,
+            agy_resume: None,
+            agy_title: None,
+            agy_checked: None,
+            agy_title_at: None,
             draft: None,
         })
     }
@@ -388,6 +412,7 @@ impl Session {
                 argv.push("--plugin-dir".into());
                 argv.push(draft::claude_mod_dir().to_string_lossy().into_owned());
             }
+            Agent::Agy => {}
         }
         argv.extend_from_slice(claude_args);
         // A report is this process's: never one left by the one before.
@@ -406,6 +431,10 @@ impl Session {
             .env("CLAUDE_HIBERNATE_ARG0", self.agent.name());
         if self.agent == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
+        }
+        if self.agent == Agent::Agy {
+            // Report state on our terminal without probing the outer one.
+            cmd.env(agy::OSC_ENV, "on");
         }
         cmd.env(draft::OUT_ENV, draft::out_path(self.me)).env_remove(draft::IN_ENV);
         if draft::in_path(self.me).exists() {
@@ -672,6 +701,13 @@ impl Session {
     }
 
     fn title(&self) -> String {
+        if self.agent == Agent::Agy {
+            let id = self.status.session_id.clone().unwrap_or_default();
+            return match &self.agy_title {
+                Some((tid, t)) if *tid == id => t.clone(),
+                _ => id,
+            };
+        }
         if self.agent == Agent::Pi {
             let t = self.pi_state().title.unwrap_or_default();
             return if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t };
@@ -705,6 +741,13 @@ impl Session {
                 let st = self.pi_state();
                 let state = if st.dialogs > 0 { detect::State::Blocked } else { detect::State::Unknown };
                 (st.starts > 0 && !st.busy && st.dialogs == 0, state)
+            }
+            Agent::Agy => {
+                // The report was cleared before the resume: ready once agy
+                // reports idle and its prompt box is drawn.
+                let r = self.parser.callbacks().agy.clone().unwrap_or_default();
+                let state = if r.state == "blocked" { detect::State::Blocked } else { detect::State::Unknown };
+                (r.idle() && agy::prompt(self.parser.screen()).is_some(), state)
             }
         };
         if ready && self.draft.is_some() {
@@ -792,6 +835,10 @@ impl Session {
             self.tick_pi();
             return;
         }
+        if self.agent == Agent::Agy {
+            self.tick_agy();
+            return;
+        }
 
         // Claude compacting the conversation on its own, as it does to an
         // idle session before the prompt cache expires, is housekeeping, not
@@ -857,6 +904,10 @@ impl Session {
         let text = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me))?.text,
             Agent::Pi => self.pi_state().draft_text,
+            Agent::Agy => match agy::prompt(self.parser.screen())? {
+                agy::Prompt::Draft(t) => t,
+                _ => return None,
+            },
         };
         (!text.trim().is_empty()).then_some(text)
     }
@@ -866,8 +917,94 @@ impl Session {
         let restored = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me)).map_or(0.0, |r| r.restored),
             Agent::Pi => self.pi_state().draft_restored,
+            Agent::Agy => -1.0, // agy has no way to put it back: paste it
         };
         (restored != 0.0).then_some(restored > 0.0)
+    }
+
+    /// agy's idle clock runs from the last key typed and the last time it
+    /// reported working over OSC 7501.
+    /// Screen redraws (spinners, the footer) are not use.
+    fn tick_agy(&mut self) {
+        // Working is use; waiting on the user is not, but holds it awake
+        // (agy_held_by), so `status` shows why.
+        let report = self.parser.callbacks().agy.clone().unwrap_or_default();
+        if report.state == "working" {
+            self.last_activity = Instant::now();
+            // Includes waiting on its background tasks and subagents.
+            self.status.held_by = Some("agy working".into());
+        } else if self.status.held_by.as_deref() == Some("agy working") {
+            self.status.held_by = None; // re-evaluated once idle long enough
+        }
+        // The conversation agy shows follows /resume and /new; look it up
+        // now and then, and fetch the title of a new one.
+        let every = if self.status.session_id.is_none() { Duration::ZERO } else { Duration::from_secs(30) };
+        let stale = self.agy_checked.is_none_or(|t| t.elapsed() >= every);
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.claude)
+            && stale
+        {
+            self.agy_checked = Some(Instant::now());
+            if let [id] = agy::open_conversations(pid.as_raw() as u32).as_slice() {
+                // agy names a conversation a little after it starts; asking
+                // runs a second agy, so not more than every few minutes.
+                let changed = self.status.session_id.as_deref() != Some(id);
+                let untitled = self.agy_title.as_ref().is_none_or(|(t, _)| t != id);
+                let due = self.agy_title_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
+                if changed || (untitled && due) {
+                    self.agy_title_at = Some(Instant::now());
+                    let t = agy::title(&self.real, id).unwrap_or_default();
+                    self.agy_title = (!t.is_empty()).then(|| (id.clone(), t));
+                }
+                self.status.session_id = Some(id.clone());
+            }
+        }
+        self.status.title = self.title();
+        self.cfg = Config::load();
+        let idle = self.last_activity.elapsed().as_secs_f64();
+        if idle >= self.cfg.idle_minutes * 60.0 {
+            self.try_hibernate(false);
+        }
+        self.status.since = now() - idle;
+        self.status.save();
+    }
+
+    /// Why agy must stay awake, from its reports, process tree and screen.
+    fn agy_held_by(&self) -> Option<String> {
+        let pid = self.child.as_ref().and_then(|c| c.claude)?.as_raw() as u32;
+        let report = self.parser.callbacks().agy.clone();
+        let Some(report) = report else {
+            return Some("agy has not reported its state (needs agy 1.4+)".into());
+        };
+        if !report.idle() {
+            return Some(match (report.state.as_str(), report.kind.as_str()) {
+                ("blocked", "") => "agy waiting on you".into(),
+                ("blocked", k) => format!("agy waiting on you ({k})"),
+                (s, _) => format!("agy {s}"),
+            });
+        }
+        if agy::remote_control(&self.args) {
+            return Some("Remote Control is on".into());
+        }
+        let ids = agy::open_conversations(pid);
+        match ids.as_slice() {
+            [] => return Some("no saved conversation yet".into()),
+            [id] if self.status.session_id.as_deref() != Some(id) => return Some("conversation changed; re-checking".into()),
+            [_] => {}
+            _ => return Some("several conversations open".into()),
+        }
+        if let Some(w) = agy::tool_processes(pid).first() {
+            return Some(format!("running {w}"));
+        }
+        match agy::prompt(self.parser.screen()) {
+            None => return Some("agy dialog or picker open".into()),
+            Some(agy::Prompt::Unknown) => return Some("unrecognized text in the prompt".into()),
+            Some(agy::Prompt::Draft(_)) if !self.cfg.sleep_with_draft => return Some("unsent text in the prompt".into()),
+            _ => {}
+        }
+        if agy::mode(self.parser.screen()).is_none() {
+            return Some("permission mode not shown".into());
+        }
+        None
     }
 
     /// pi's idle clock runs from the last key typed and the last thing the
@@ -905,6 +1042,9 @@ impl Session {
         }
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
+        }
+        if self.agent == Agent::Agy {
+            return self.agy_held_by();
         }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
@@ -1041,6 +1181,11 @@ impl Session {
             return;
         }
         self.status.held_by = self.held_by();
+        if let Some(why) = &self.status.held_by
+            && forced
+        {
+            log(&format!("sleep refused: {why}"));
+        }
         if self.status.held_by.is_some() {
             if forced {
                 self.status.refused = Some((now(), self.status.held_by.clone().unwrap_or_default()));
@@ -1051,6 +1196,15 @@ impl Session {
         let pid = child.pid;
         self.status.freed_kb = rss_kb(pid) + child.claude.map(rss_kb).unwrap_or(0);
         self.draft = if self.cfg.sleep_with_draft { self.last_draft() } else { None };
+        if self.agent == Agent::Agy {
+            let id = self.status.session_id.clone().unwrap_or_default();
+            if self.agy_title.as_ref().is_none_or(|(t, _)| *t != id)
+                && let Some(t) = agy::title(&self.real, &id)
+            {
+                self.agy_title = Some((id.clone(), t));
+            }
+            self.agy_resume = Some((id, agy::mode(self.parser.screen())));
+        }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
             let cwd = st.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
@@ -1153,7 +1307,7 @@ impl Session {
 
     fn wake(&mut self, held_input: Vec<u8>) {
         let Some(id) = self.status.session_id.clone() else { return };
-        if self.agent == Agent::Pi && self.pi_resume.is_none() {
+        if (self.agent == Agent::Pi && self.pi_resume.is_none()) || (self.agent == Agent::Agy && self.agy_resume.is_none()) {
             return;
         }
         log(&format!("wake input {:?}", String::from_utf8_lossy(&held_input)));
@@ -1179,6 +1333,15 @@ impl Session {
                 argv.push("--session".into());
                 argv.push(file);
                 (argv, Some(cwd))
+            }
+            Agent::Agy => {
+                let Some((id, mode)) = self.agy_resume.clone() else { return };
+                // The next report is the resumed agy's.
+                self.parser.callbacks_mut().agy = None;
+                self.agy_checked = None;
+                let mut argv = agy::resume_args(&self.args, mode.as_deref());
+                argv.push(format!("--conversation={id}"));
+                (argv, None)
             }
         };
         match &self.draft {

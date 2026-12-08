@@ -150,6 +150,11 @@ pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     )
 }
 
+/// The real agy, found the same way.
+pub fn find_real_agy(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
+    find_real(wait, "agy", configured, &[".local/bin/agy"], &["/usr/local/bin/agy", "/opt/homebrew/bin/agy"])
+}
+
 /// Whether a lookup waits out a self-update in progress (see retry.rs).
 #[derive(Clone, Copy)]
 pub enum Wait {
