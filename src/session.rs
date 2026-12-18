@@ -1386,10 +1386,11 @@ impl Session {
         let reveal = blocked || elapsed >= reveal_after();
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
-        let resting = w.child.cb().status.resting();
         // The per-agent check reads files or lists processes: not every poll.
-        let check =
-            quiet && resting && !blocked && w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        // (The clock is read before resting(), as it always was.)
+        let due = w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        let resting = w.child.cb().status.resting();
+        let check = quiet && resting && !blocked && due;
         let ready = check && matches!(&self.phase, Phase::Waking(w) if self.at_resumed_prompt(w));
         // Stamped once the check has run, so the gap counts from its end.
         if check && let Phase::Waking(w) = &mut self.phase {

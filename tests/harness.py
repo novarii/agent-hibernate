@@ -83,11 +83,14 @@ class Run:
         return cond()
 
     def wait_for(self, pred, secs, what):
-        """The status once pred holds for it."""
-        s = self.until(lambda: (s := self.status()) and pred(s) and s, secs)
-        if not s:
-            raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
-        return s
+        """The status once pred holds for it (output is pumped before each look)."""
+        end = time.time() + secs
+        while time.time() < end:
+            self.pump(0.05)
+            s = self.status()
+            if s and pred(s):
+                return s
+        raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
 
     def entries(self):
         """(session, pid, text) for every line the agent received."""
@@ -99,8 +102,12 @@ class Run:
         return [e[2] for e in self.entries()]
 
     def wait_texts(self, want, secs, what):
-        if not self.until(lambda: self.texts() == want, secs):
-            raise AssertionError(f"timed out waiting for {what}: {self.entries()}")
+        end = time.time() + secs
+        while time.time() < end:
+            self.pump(0.05)
+            if self.texts() == want:
+                return
+        raise AssertionError(f"timed out waiting for {what}: {self.entries()}")
 
     def wait_out(self, needle, secs):
         found = self.until(lambda: needle in self.out, secs)
@@ -306,9 +313,10 @@ def reports_to_the_outer_terminal():
     # The agent's own report passes through too, signed with the wrapper's
     # token, which the outer terminal ignores. The wrapper's is signed with the outer one.
     pat = rb"\x1b\]7577;(pid=(\d+):time=\d+:argv=([^:]*)(?::cwd=[^:]*)?):mac=([0-9a-f]{64})"
-    signed = lambda: [m for m in re.finditer(pat, r.out) if hashlib.sha256(m.group(1) + b":" + token.encode()).hexdigest().encode() == m.group(4)]
-    r.until(signed, 10)
-    ours = signed()
+    ours, end = [], time.time() + 10
+    while not ours and time.time() < end:
+        r.pump(0.05)
+        ours = [m for m in re.finditer(pat, r.out) if hashlib.sha256(m.group(1) + b":" + token.encode()).hexdigest().encode() == m.group(4)]
     assert len(ours) == 1, f"{len(ours)} reports signed with the outer token"
     m = ours[0]
     assert int(m.group(2)) == r.pid, (m.group(2), r.pid)
