@@ -1,6 +1,6 @@
 [package]
 name = "agent-hibernate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Free the memory of idle coding agents (Claude Code, pi, agy, any OSC 7501/7577 program); resume them on the first keystroke."
