@@ -51,8 +51,9 @@ usage:
 /// Run `claude`, `pi` or `agy`: interactive sessions under the wrapper,
 /// anything else execs the real program.
 fn shim(name: &str, args: Vec<String>) -> anyhow::Result<i32> {
-    let real = args::find_real(name, &state::Config::load(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("real `{name}` not found (set real_{name} in {})", state::config_path().display()))?;
+    let real = args::find_real(name, &state::Config::load(), args::Wait::ForUpdate).ok_or_else(|| {
+        anyhow::anyhow!("real `{name}` not found (set real_{name} in {})", state::config_path().display())
+    })?;
     let (kind, wrap) = match name {
         "claude" => (session::Agent::Claude, args::wants_wrapping(&args)),
         "pi" => (session::Agent::Pi, pi::wants_wrapping(&args)),
@@ -72,7 +73,8 @@ fn wrap(args: Vec<String>) -> anyhow::Result<i32> {
         Some("--") => args[1..].to_vec(),
         _ => args,
     };
-    let (program, rest) = args.split_first().ok_or_else(|| anyhow::anyhow!("usage: agent-hibernate wrap -- <program> [args...]"))?;
+    let (program, rest) =
+        args.split_first().ok_or_else(|| anyhow::anyhow!("usage: agent-hibernate wrap -- <program> [args...]"))?;
     // Absolute, so a resume in another directory runs the same program; not
     // through its symlink, whose name the program may go by.
     let real = if program.contains('/') { std::path::absolute(program).ok() } else { args::which(program) };
@@ -110,7 +112,8 @@ fn main() {
         std::process::exit(passthrough(invoked_as, &raw));
     };
     // The PTY leader passes the token we gave the agent straight through.
-    let leader = !matches!(invoked_as, "claude" | "pi" | "agy") && rest.first().map(String::as_str) == Some("__pty-leader");
+    let leader =
+        !matches!(invoked_as, "claude" | "pi" | "agy") && rest.first().map(String::as_str) == Some("__pty-leader");
     if !leader {
         proto::take_outer_token();
     }

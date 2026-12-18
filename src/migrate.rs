@@ -98,7 +98,8 @@ fn alive(pid: u64) -> bool {
 /// A foreground process that is already a hibernating wrapper: this binary
 /// (whatever its argv0), or the Python prototype it replaced.
 fn is_wrapper(p: &Value) -> bool {
-    let argv: Vec<&str> = p["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let argv: Vec<&str> =
+        p["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let argv0 = argv.first().copied().unwrap_or("");
     let base = argv0.rsplit('/').next().unwrap_or("");
     if base.starts_with("python") || argv.iter().any(|a| crate::state::mentions_us(a)) {
@@ -109,7 +110,8 @@ fn is_wrapper(p: &Value) -> bool {
     if pid.is_some_and(|pid| crate::state::Status::load_all().iter().any(|s| u64::from(s.pid) == pid)) {
         return true;
     }
-    pid.is_some_and(crate::state::exe_is_ours) || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(crate::state::our_name))
+    pid.is_some_and(crate::state::exe_is_ours)
+        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(crate::state::our_name))
 }
 
 fn is_claude(p: &Value) -> bool {
@@ -166,7 +168,8 @@ fn pending_timers(path: &PathBuf) -> Vec<String> {
                     }
                 }
                 Some("tool_result") => {
-                    let Some((name, input, used_at)) = c["tool_use_id"].as_str().and_then(|id| uses.get(id)).cloned() else {
+                    let Some((name, input, used_at)) = c["tool_use_id"].as_str().and_then(|id| uses.get(id)).cloned()
+                    else {
                         continue;
                     };
                     // The transcript keeps the result as text; the job id is its first 8-hex word.
@@ -240,7 +243,8 @@ fn check(agent: &Value, later: bool) -> Verdict {
         return Verdict::Skip("claude is not running directly under the pane's shell".into());
     }
     // Claude's own record follows the agents panel switching conversations.
-    if let Some(shown) = crate::state::claude_registry(pid as u32).and_then(|r| r["sessionId"].as_str().map(str::to_string))
+    if let Some(shown) =
+        crate::state::claude_registry(pid as u32).and_then(|r| r["sessionId"].as_str().map(str::to_string))
         && shown != session_id
     {
         return Verdict::Skip("conversation changed; herdr hasn't caught up".into());
@@ -276,9 +280,14 @@ fn check(agent: &Value, later: bool) -> Verdict {
     if crate::state::claude_registry(pid as u32).is_some_and(|r| r["bridgeSessionId"].is_string()) {
         return Verdict::Skip("Remote Control is on".into());
     }
-    let argv = proc_["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let cwd =
-        proc_["cwd"].as_str().map(str::to_string).or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned()));
+    let argv = proc_["argv"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let cwd = proc_["cwd"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned()));
     let Some(cwd) = cwd else { return Verdict::Skip("working directory unknown".into()) };
     let mode = crate::state::last_permission_mode(&path, &session_id);
     Verdict::Move(Plan {
@@ -299,7 +308,11 @@ fn check(agent: &Value, later: bool) -> Verdict {
 /// that isn't ours and so has no status reports to go by.
 fn has_tool_processes(pid: nix::unistd::Pid) -> Option<bool> {
     // -ww: never cut the command line to the terminal width (Linux procps).
-    let o = std::process::Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output().ok().filter(|o| o.status.success())?;
+    let o = std::process::Command::new("ps")
+        .args(["-ww", "-A", "-o", "ppid=,args="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&o.stdout).lines().any(|l| {
         let mut it = l.split_whitespace();
         it.next() == Some(&pid.to_string()) && l.contains("shell-snapshots")
@@ -351,12 +364,15 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
         Verdict::Skip(why) => bail!("not moved: {why}"),
         Verdict::Quiet => bail!("claude is gone from the pane"),
     };
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM).context("stopping claude")?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM)
+        .context("stopping claude")?;
     if !wait_until(Duration::from_secs(20), || !alive(p.pid)) {
         bail!("claude did not exit on SIGTERM; left it running");
     }
     // Only type the relaunch once the shell itself is back in the foreground.
-    let shell_back = wait_until(Duration::from_secs(10), || process_info(&p.pane).is_ok_and(|(shell, fg)| fg.len() == 1 && fg[0]["pid"].as_u64() == shell));
+    let shell_back = wait_until(Duration::from_secs(10), || {
+        process_info(&p.pane).is_ok_and(|(shell, fg)| fg.len() == 1 && fg[0]["pid"].as_u64() == shell)
+    });
     if !shell_back {
         bail!("the shell did not come back after claude exited; run `claude --resume {}` there", p.session_id);
     }
@@ -395,7 +411,11 @@ const LATER_SETTLE: Duration = Duration::from_secs(4);
 /// its own session so it outlives that pane's claude.
 fn move_later(pane: &str, session_id: &str) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["__migrate-later", pane, session_id]).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(["__migrate-later", pane, session_id])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     unsafe {
         cmd.pre_exec(|| {
             nix::unistd::setsid()?;
@@ -458,7 +478,10 @@ fn survey(o: &Opts) -> Result<(Vec<Plan>, Option<Plan>, usize)> {
         let title: String = a["terminal_title_stripped"].as_str().unwrap_or("").chars().take(44).collect();
         match check(a, own) {
             Verdict::Move(p) if own => {
-                println!("{:7} {pane:9} {title:44} after this turn", if o.dry_run || o.confirm { "would" } else { "later" });
+                println!(
+                    "{:7} {pane:9} {title:44} after this turn",
+                    if o.dry_run || o.confirm { "would" } else { "later" }
+                );
                 later = Some(p);
             }
             Verdict::Move(p) => {
@@ -473,7 +496,10 @@ fn survey(o: &Opts) -> Result<(Vec<Plan>, Option<Plan>, usize)> {
         }
     }
     let total = plans.len() + usize::from(later.is_some());
-    println!("\n{total} to move, {skipped} skipped{}", if later.is_some() { " (this pane after this turn)" } else { "" });
+    println!(
+        "\n{total} to move, {skipped} skipped{}",
+        if later.is_some() { " (this pane after this turn)" } else { "" }
+    );
     println!("Agents that are working, waiting on you, or holding unsent text are skipped, so nothing is interrupted.");
     Ok((plans, later, skipped))
 }

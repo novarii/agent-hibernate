@@ -101,7 +101,9 @@ pub struct Statuses {
 fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID
         && id.split('/').count() <= MAX_SEGMENTS
-        && id.split('/').all(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
+        && id.split('/').all(|s| {
+            (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+        })
 }
 
 fn valid_value(v: &str) -> bool {
@@ -113,7 +115,8 @@ fn valid_value(v: &str) -> bool {
 fn decode_text(v: &str) -> Option<String> {
     use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
     let mode = if v.ends_with('=') { DecodePaddingMode::RequireCanonical } else { DecodePaddingMode::RequireNone };
-    let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(mode));
+    let engine =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(mode));
     let text = String::from_utf8(engine.decode(v).ok()?).ok()?;
     (!text.chars().any(char::is_control)).then_some(text)
 }
@@ -236,7 +239,9 @@ impl Statuses {
         let Some(root) = self.root() else {
             return Some(format!("{name} has not reported its state yet"));
         };
-        let (id, r) = std::iter::once(("", root)).chain(self.records.iter().map(|(k, (v, _))| (k.as_str(), v))).find(|(_, r)| !r.state.resting())?;
+        let (id, r) = std::iter::once(("", root))
+            .chain(self.records.iter().map(|(k, (v, _))| (k.as_str(), v)))
+            .find(|(_, r)| !r.state.resting())?;
         let what = if id.is_empty() { name.to_string() } else { format!("{name} ({id})") };
         Some(match (r.state, r.kind.as_str()) {
             (State::Blocked, "") => format!("{what} waiting on you"),
@@ -280,8 +285,9 @@ static OUTER_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::n
 /// Take the token of the terminal we run in out of the environment, before
 /// any thread or child starts: nothing we start may report to it but us.
 pub fn take_outer_token() {
-    let token =
-        std::env::var(TOKEN_ENV).ok().filter(|t| (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    let token = std::env::var(TOKEN_ENV).ok().filter(|t| {
+        (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    });
     // SAFETY: called first thing in main, while single-threaded.
     unsafe { std::env::remove_var(TOKEN_ENV) };
     let _ = OUTER_TOKEN.set(token);
@@ -296,7 +302,8 @@ pub fn outer_token() -> Option<String> {
 fn new_token() -> String {
     const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
     let mut bytes = [0u8; 32];
-    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)).is_ok();
+    let ok =
+        std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)).is_ok();
     assert!(ok, "no /dev/urandom for the OSC 7577 token");
     bytes.iter().map(|b| SET[(*b & 63) as usize] as char).collect()
 }
@@ -347,7 +354,12 @@ impl ResumeState {
                 _ => malformed = true,
             }
         }
-        let number = |k: &str| pairs.get(k).filter(|v| !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok());
+        let number = |k: &str| {
+            pairs
+                .get(k)
+                .filter(|v| !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<i64>().ok())
+        };
         let Some(time) = number("time") else { return ResumeEvent::Ignored };
         if (time - now).abs() > TIME_WINDOW {
             return ResumeEvent::Ignored;
@@ -538,10 +550,16 @@ mod tests {
         assert_eq!(report(&mut r, "pid=42:time=999:clear=1", 1010), ResumeEvent::Ignored);
         assert!(r.record.is_some());
         // Another process can't own a record; a refused report drops nothing of the agent's.
-        assert_eq!(report(&mut r, &format!("pid=7:time=1001:argv={}", b64("sh")), 1010), ResumeEvent::Rejected("pid is not the agent"));
+        assert_eq!(
+            report(&mut r, &format!("pid=7:time=1001:argv={}", b64("sh")), 1010),
+            ResumeEvent::Rejected("pid is not the agent")
+        );
         assert!(r.record.is_some());
         // A bad report from the owner drops its record.
-        assert_eq!(report(&mut r, &format!("pid=42:time=1002:argv={}", b64("./rel")), 1010), ResumeEvent::Rejected("bad program"));
+        assert_eq!(
+            report(&mut r, &format!("pid=42:time=1002:argv={}", b64("./rel")), 1010),
+            ResumeEvent::Rejected("bad program")
+        );
         assert!(r.record.is_none());
         assert_eq!(report(&mut r, &ok.replace("1000", "1003"), 1010), ResumeEvent::Recorded);
         assert_eq!(report(&mut r, "pid=42:time=1004:clear=1", 1010), ResumeEvent::Cleared);
@@ -557,9 +575,18 @@ mod tests {
         assert_eq!(r.apply(b"pid=42:time=1000:argv=c2g=", 1000, |_| true), ResumeEvent::Ignored);
         assert!(r.record.is_none());
         // Strict: a repeated key or an unknown needed key is refused.
-        assert!(matches!(report(&mut r, &format!("pid=42:time=1000:time=1000:argv={}", b64("sh")), 1000), ResumeEvent::Rejected(_)));
-        assert!(matches!(report(&mut r, &format!("pid=42:time=1001:need=env:argv={}", b64("sh")), 1000), ResumeEvent::Rejected(_)));
-        assert!(matches!(report(&mut r, &format!("pid=42:time=1002:mac={}:argv={}", "0".repeat(64), b64("sh")), 1000), ResumeEvent::Rejected(_)));
+        assert!(matches!(
+            report(&mut r, &format!("pid=42:time=1000:time=1000:argv={}", b64("sh")), 1000),
+            ResumeEvent::Rejected(_)
+        ));
+        assert!(matches!(
+            report(&mut r, &format!("pid=42:time=1001:need=env:argv={}", b64("sh")), 1000),
+            ResumeEvent::Rejected(_)
+        ));
+        assert!(matches!(
+            report(&mut r, &format!("pid=42:time=1002:mac={}:argv={}", "0".repeat(64), b64("sh")), 1000),
+            ResumeEvent::Rejected(_)
+        ));
         // After a refused report, an older one can't come back.
         assert_eq!(report(&mut r, &format!("pid=42:time=1001:argv={}", b64("sh")), 1000), ResumeEvent::Ignored);
     }

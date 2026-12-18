@@ -20,18 +20,20 @@ pub const OSC_ENV: &str = "AGY_CLI_OSC7501";
 
 /// `agy <command>` subcommands, which never start an interactive session.
 const SUBCOMMANDS: &[&str] = &[
-    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
-    "remote-control", "server", "update", "usage",
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout", "mcp", "mic-serve",
+    "models", "plugin", "plugins", "remote-control", "server", "update", "usage",
 ];
 /// Flags that take a value (`-flag value` or `-flag=value`; Go's flag package
 /// accepts one or two dashes).
 const VALUE_FLAGS: &[&str] = &[
-    "add-dir", "agent", "conversation", "r", "resume", "effort", "mode", "model", "project", "settings", "log-file", "print", "p", "prompt",
-    "prompt-interactive", "i", "output-format", "print-timeout", "json-schema", "input-format", "hub-port",
+    "add-dir", "agent", "conversation", "r", "resume", "effort", "mode", "model", "project", "settings", "log-file",
+    "print", "p", "prompt", "prompt-interactive", "i", "output-format", "print-timeout", "json-schema", "input-format",
+    "hub-port",
 ];
 /// Flags that pick the conversation or send a first prompt; waking passes
 /// `--conversation=<id>` instead.
-const SESSION_FLAGS: &[&str] = &["c", "continue", "conversation", "r", "resume", "new-project", "prompt-interactive", "i"];
+const SESSION_FLAGS: &[&str] =
+    &["c", "continue", "conversation", "r", "resume", "new-project", "prompt-interactive", "i"];
 const MODES: &[&str] = &["accept-edits", "auto", "plan"];
 
 /// `--flag=value` / `-flag` as (name, inline value).
@@ -114,9 +116,14 @@ fn lock_id(path: &str) -> Option<String> {
 /// Conversations agy holds open (normally one).
 pub fn open_conversations(pid: u32) -> Vec<String> {
     let mut ids: Vec<String> = if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-        fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter_map(|p| lock_id(&p.to_string_lossy())).collect()
+        fds.flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter_map(|p| lock_id(&p.to_string_lossy()))
+            .collect()
     } else {
-        let Ok(o) = Command::new("lsof").args(["-n", "-P", "-Fn", "-p", &pid.to_string()]).stderr(Stdio::null()).output() else {
+        let Ok(o) =
+            Command::new("lsof").args(["-n", "-P", "-Fn", "-p", &pid.to_string()]).stderr(Stdio::null()).output()
+        else {
             return vec![];
         };
         String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.strip_prefix('n')).filter_map(lock_id).collect()
@@ -142,7 +149,8 @@ fn prompt_box(screen: &vt100::Screen) -> Option<(Vec<u16>, u16)> {
     let footer = rules.last()? + 1;
     rules.windows(2).rev().find_map(|w| {
         let first = text.get(w[0] as usize + 1)?;
-        (w[1] > w[0] + 1 && (first.starts_with('>') || first.starts_with('!'))).then(|| ((w[0] + 1..w[1]).collect(), footer))
+        (w[1] > w[0] + 1 && (first.starts_with('>') || first.starts_with('!')))
+            .then(|| ((w[0] + 1..w[1]).collect(), footer))
     })
 }
 
@@ -210,14 +218,21 @@ pub fn mode(screen: &vt100::Screen) -> Option<String> {
     if !line.contains(" · ") {
         return None;
     }
-    let found = line.split_whitespace().collect::<Vec<_>>().windows(2).find_map(|w| (w[1] == "·" && MODES.contains(&w[0])).then(|| w[0].to_string()));
+    let found = line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find_map(|w| (w[1] == "·" && MODES.contains(&w[0])).then(|| w[0].to_string()));
     Some(found.unwrap_or_else(|| "default".into()))
 }
 
 /// The conversation's title from `agy conversations list`, if it has one.
 pub fn title(real: &std::path::Path, id: &str) -> Option<String> {
     let mut cmd = Command::new(real);
-    cmd.args(["conversations", "list", "--limit", "0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args(["conversations", "list", "--limit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     // A title is nice to have: don't wait out an update for it.
     let mut child = crate::retry::spawn_now(&mut cmd).ok()?;
     let mut stdout = child.stdout.take()?;
@@ -265,10 +280,16 @@ mod tests {
     #[test]
     fn resume_drops_pickers_prompt_and_mode() {
         assert_eq!(
-            resume_args(&v(&["--dangerously-skip-permissions", "-c", "--model", "m", "--mode", "plan", "fix it"]), Some("auto")),
+            resume_args(
+                &v(&["--dangerously-skip-permissions", "-c", "--model", "m", "--mode", "plan", "fix it"]),
+                Some("auto")
+            ),
             v(&["--dangerously-skip-permissions", "--model", "m", "--mode=auto"])
         );
-        assert_eq!(resume_args(&v(&["--conversation=abc", "--add-dir", "/x", "-i", "hi"]), None), v(&["--add-dir", "/x"]));
+        assert_eq!(
+            resume_args(&v(&["--conversation=abc", "--add-dir", "/x", "-i", "hi"]), None),
+            v(&["--add-dir", "/x"])
+        );
         assert_eq!(resume_args(&v(&["-mode=plan", "-r", "abc"]), Some("default")), Vec::<String>::new());
         assert_eq!(resume_args(&v(&["--mode", "plan"]), None), v(&["--mode", "plan"]));
     }
@@ -279,7 +300,10 @@ mod tests {
         let interactive = |a: &[&str]| {
             let args = v(a);
             !args.first().is_some_and(|x| SUBCOMMANDS.contains(&x.as_str()))
-                && !args.iter().map_while(|x| flag(x)).any(|(n, _)| matches!(n, "p" | "print" | "prompt" | "h" | "help" | "remote-agent"))
+                && !args
+                    .iter()
+                    .map_while(|x| flag(x))
+                    .any(|(n, _)| matches!(n, "p" | "print" | "prompt" | "h" | "help" | "remote-agent"))
         };
         assert!(interactive(&["--model", "p", "hello"]));
         assert!(!interactive(&["-p", "hello"]));
@@ -294,7 +318,10 @@ mod tests {
     fn screen(cols: u16, body: &str) -> vt100::Parser {
         let mut p = parser(12, cols);
         let rule = "─".repeat(cols as usize);
-        p.process(format!("history\r\n{rule}\r\n{body}\r\n{rule}\r\n? for shortcuts      auto · Gemini 4 Neon · high").as_bytes());
+        p.process(
+            format!("history\r\n{rule}\r\n{body}\r\n{rule}\r\n? for shortcuts      auto · Gemini 4 Neon · high")
+                .as_bytes(),
+        );
         p
     }
 
@@ -309,8 +336,14 @@ mod tests {
         assert_eq!(prompt(p.screen()), Some(Prompt::Empty));
         let p = screen(60, "> \x1b[33msomething else entirely\x1b[m");
         assert_eq!(prompt(p.screen()), Some(Prompt::Unknown));
-        let p = screen(60, "> line one is fairly long so that it will wrap around the\r\n  box width ok\r\n  second line");
-        assert_eq!(prompt(p.screen()), Some(Prompt::Draft("line one is fairly long so that it will wrap around the box width ok\nsecond line".into())));
+        let p =
+            screen(60, "> line one is fairly long so that it will wrap around the\r\n  box width ok\r\n  second line");
+        assert_eq!(
+            prompt(p.screen()),
+            Some(Prompt::Draft(
+                "line one is fairly long so that it will wrap around the box width ok\nsecond line".into()
+            ))
+        );
     }
 
     #[test]
@@ -330,7 +363,10 @@ mod tests {
         let out = "Saved conversations: 2\n\nID                                    SIZE      MODIFIED          STATUS  TITLE\n\
             b2ef425f-ad75-414b-922e-79056066f3c4  512.0 KB  2026-12-02 20:43  idle    Say hello in three words.\n\
             558cfea5-cc5a-4a04-a947-7257daf9ca1a  13.4 MB   2026-12-06 16:02  idle    (untitled)\n";
-        assert_eq!(parse_title(out, "b2ef425f-ad75-414b-922e-79056066f3c4").as_deref(), Some("Say hello in three words."));
+        assert_eq!(
+            parse_title(out, "b2ef425f-ad75-414b-922e-79056066f3c4").as_deref(),
+            Some("Say hello in three words.")
+        );
         assert_eq!(parse_title(out, "558cfea5-cc5a-4a04-a947-7257daf9ca1a"), None);
         assert_eq!(parse_title(out, "nope"), None);
     }

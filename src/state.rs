@@ -38,7 +38,9 @@ pub fn mentions_us(s: &str) -> bool {
 
 /// `AGENT_HIBERNATE_<suffix>`, falling back to the pre-rename `CLAUDE_HIBERNATE_<suffix>`.
 pub fn env(suffix: &str) -> Option<String> {
-    std::env::var(format!("AGENT_HIBERNATE_{suffix}")).or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}"))).ok()
+    std::env::var(format!("AGENT_HIBERNATE_{suffix}"))
+        .or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}")))
+        .ok()
 }
 
 fn runtime_dir_named(name: &str) -> PathBuf {
@@ -65,7 +67,8 @@ fn private_dir(dir: &Path) -> bool {
         // It was open to others: drop anything in it that isn't ours or is a link.
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
-                let bad = fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink() || m.uid() != unsafe { libc::getuid() });
+                let bad = fs::symlink_metadata(e.path())
+                    .is_ok_and(|m| m.file_type().is_symlink() || m.uid() != unsafe { libc::getuid() });
                 if bad {
                     let _ = fs::remove_file(e.path()).or_else(|_| fs::remove_dir_all(e.path()));
                 }
@@ -102,7 +105,11 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 fn config_dir(name: &str) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join(name)
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".config"))
+        .join(name)
 }
 
 pub fn config_path() -> PathBuf {
@@ -236,7 +243,8 @@ impl HookState {
     /// redrawing it. Seconds after PostCompact that still count.
     pub fn compacting(&self, now: f64) -> bool {
         const SETTLE_SECS: f64 = 10.0;
-        self.compact_started > 0.0 && (self.compact_ended < self.compact_started || now - self.compact_ended < SETTLE_SECS)
+        self.compact_started > 0.0
+            && (self.compact_ended < self.compact_started || now - self.compact_ended < SETTLE_SECS)
     }
 
     pub fn pending_timers(&self) -> Vec<String> {
@@ -297,9 +305,11 @@ impl Status {
         // (the old binary made it 0775, inside a private XDG_RUNTIME_DIR).
         let private = |d: &Path, mask: u32| {
             use std::os::unix::fs::MetadataExt;
-            fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & mask == 0)
+            fs::symlink_metadata(d)
+                .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & mask == 0)
         };
-        let legacy_ok = private(&legacy, 0o002) && (private(&legacy, 0o022) || legacy.parent().is_some_and(|p| private(p, 0o077)));
+        let legacy_ok =
+            private(&legacy, 0o002) && (private(&legacy, 0o022) || legacy.parent().is_some_and(|p| private(p, 0o077)));
         let dirs: Vec<PathBuf> = std::iter::once(runtime_dir()).chain(legacy_ok.then_some(legacy)).collect();
         let mut out: Vec<Status> = dirs
             .iter()
@@ -382,7 +392,9 @@ fn is_wrapper_pid(pid: u32) -> bool {
 }
 
 fn wrapper_by_children(pid: u32) -> bool {
-    let Ok(o) = std::process::Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output() else { return false };
+    let Ok(o) = std::process::Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output() else {
+        return false;
+    };
     let text = String::from_utf8_lossy(&o.stdout);
     let kids: Vec<&str> = text
         .lines()
@@ -407,7 +419,11 @@ pub fn exe_is_ours(pid: u64) -> bool {
 
 /// Where Claude Code keeps a session's conversation, if it has saved one.
 pub fn transcript_path(session_id: &str) -> Option<PathBuf> {
-    fs::read_dir(claude_dir().join("projects")).ok()?.flatten().map(|d| d.path().join(format!("{session_id}.jsonl"))).find(|p| p.exists())
+    fs::read_dir(claude_dir().join("projects"))
+        .ok()?
+        .flatten()
+        .map(|d| d.path().join(format!("{session_id}.jsonl")))
+        .find(|p| p.exists())
 }
 
 /// Claude Code's config directory.
@@ -447,10 +463,17 @@ pub fn claude_registry(pid: u32) -> Option<serde_json::Value> {
 /// A live claude process other than `except` has this session open.
 pub fn session_open_elsewhere(session_id: &str, except: Option<u32>) -> bool {
     let Ok(entries) = fs::read_dir(claude_dir().join("sessions")) else { return false };
-    entries.flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).any(|v| {
-        let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-        v["sessionId"] == session_id && pid > 0 && Some(pid) != except && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
-    })
+    entries
+        .flatten()
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .any(|v| {
+            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+            v["sessionId"] == session_id
+                && pid > 0
+                && Some(pid) != except
+                && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+        })
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> bool {

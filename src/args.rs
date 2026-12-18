@@ -6,25 +6,33 @@ use std::path::{Path, PathBuf};
 use crate::state::Config;
 
 const SUBCOMMANDS: &[&str] = &[
-    "accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp", "plugin", "plugins", "purge",
-    "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update", "upgrade",
+    "accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp",
+    "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update", "upgrade",
 ];
 /// Not a local session to resume: print mode, help, and `--cloud`, which
 /// runs the session in the cloud and only attaches to it here.
-const NON_INTERACTIVE: &[&str] = &["-p", "--print", "-h", "--help", "-v", "--version", "--cloud", "--bg", "--background", "--desktop"];
+const NON_INTERACTIVE: &[&str] =
+    &["-p", "--print", "-h", "--help", "-v", "--version", "--cloud", "--bg", "--background", "--desktop"];
 /// Options that take one value (`<x>` or `[x]` in `claude --help`). Like
 /// commander, a following token that does not start with `-` is the value.
 const VALUE_FLAGS: &[&str] = &[
-    "--agent", "--agents", "--append-system-prompt", "--autocompact", "--cloud", "--debug", "-d", "--debug-file", "--effort", "--environment",
-    "--fallback-model", "--from-pr", "--input-format", "--json-schema", "--max-budget-usd", "--model", "--name", "-n", "--output-format", "--permission-mode",
-    "--permission-prompts", "--plugin-dir", "--plugin-url", "--prompt-suggestions", "--remote-control", "--remote-control-session-name-prefix", "--resume",
-    "-r", "--session-id", "--setting-sources", "--settings", "--system-prompt", "--system-prompt-snapshot", "--teleport", "--worktree", "-w",
+    "--agent", "--agents", "--append-system-prompt", "--autocompact", "--cloud", "--debug", "-d", "--debug-file",
+    "--effort", "--environment", "--fallback-model", "--from-pr", "--input-format", "--json-schema",
+    "--max-budget-usd", "--model", "--name", "-n", "--output-format", "--permission-mode", "--permission-prompts",
+    "--plugin-dir", "--plugin-url", "--prompt-suggestions", "--remote-control", "--remote-control-session-name-prefix",
+    "--resume", "-r", "--session-id", "--setting-sources", "--settings", "--system-prompt", "--system-prompt-snapshot",
+    "--teleport", "--worktree", "-w",
 ];
 /// Variadic options (`<x...>`): every following non-flag token is a value.
-const VARIADIC_FLAGS: &[&str] =
-    &["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config", "--tools"];
+const VARIADIC_FLAGS: &[&str] = &[
+    "--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools", "--file",
+    "--mcp-config", "--tools",
+];
 /// Options that pick or create the session; waking passes `--resume <id>` instead.
-const SESSION_FLAGS: &[&str] = &["-c", "--continue", "--fork-session", "-r", "--resume", "--session-id", "--from-pr", "--teleport", "--worktree", "-w"];
+const SESSION_FLAGS: &[&str] = &[
+    "-c", "--continue", "--fork-session", "-r", "--resume", "--session-id", "--from-pr", "--teleport", "--worktree",
+    "-w",
+];
 
 /// Quote for a POSIX shell, leaving plain words as they are.
 pub fn shell_quote(s: &str) -> String {
@@ -198,20 +206,30 @@ mod tests {
             v(&["--model", "opus", "--dangerously-skip-permissions"])
         );
         assert_eq!(resume_args(&v(&["--model=opus", "-r"])), v(&["--model=opus"]));
-        assert_eq!(resume_args(&v(&["--add-dir", "a", "b", "--permission-mode", "plan", "fix it"])), v(&["--add-dir", "a", "b", "--permission-mode", "plan"]));
+        assert_eq!(
+            resume_args(&v(&["--add-dir", "a", "b", "--permission-mode", "plan", "fix it"])),
+            v(&["--add-dir", "a", "b", "--permission-mode", "plan"])
+        );
         assert_eq!(resume_args(&v(&["--verbose", "--", "-starts with dash"])), v(&["--verbose"]));
     }
 
     #[test]
     fn resume_restores_mode_and_dirs() {
         assert_eq!(
-            for_resume(&v(&["--dangerously-skip-permissions", "--permission-mode", "auto", "-r", "x"]), Some("plan"), &v(&["/a"])),
+            for_resume(
+                &v(&["--dangerously-skip-permissions", "--permission-mode", "auto", "-r", "x"]),
+                Some("plan"),
+                &v(&["/a"])
+            ),
             v(&["--allow-dangerously-skip-permissions", "--permission-mode", "plan", "--add-dir", "/a"])
         );
         assert_eq!(
             for_resume(&v(&["--permission-mode=auto", "--model", "opus"]), Some("default"), &[]),
             v(&["--model", "opus", "--permission-mode", "default"])
         );
-        assert_eq!(for_resume(&v(&["--dangerously-skip-permissions"]), None, &[]), v(&["--dangerously-skip-permissions"]));
+        assert_eq!(
+            for_resume(&v(&["--dangerously-skip-permissions"]), None, &[]),
+            v(&["--dangerously-skip-permissions"])
+        );
     }
 }

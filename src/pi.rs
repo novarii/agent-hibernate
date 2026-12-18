@@ -24,21 +24,23 @@ pub const EXPECT_ENV: &str = "AGENT_HIBERNATE_PI_SESSION";
 const SUBCOMMANDS: &[&str] = &["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"];
 /// Options that always take the next argument (`i + 1 < args.length` in pi's parser).
 const VALUE_FLAGS: &[&str] = &[
-    "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--name", "-n", "--session", "--session-id", "--fork", "--session-dir",
-    "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill", "--prompt-template", "--theme",
-    "--agent-dir",
+    "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--name", "-n", "--session",
+    "--session-id", "--fork", "--session-dir", "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking",
+    "--export", "--extension", "-e", "--skill", "--prompt-template", "--theme", "--agent-dir",
 ];
 /// Options that take the next argument unless it looks like an option.
 const OPTIONAL_VALUE_FLAGS: &[&str] = &["--mode", "--use-theme", "--tui-mode", "--list-models", "--print", "-p"];
 /// pi's own options that take no value. Any other `--x` is an extension
 /// flag, which pi gives the next argument as a value.
 const BOOL_FLAGS: &[&str] = &[
-    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates",
-    "-np", "--no-themes", "--no-context-files", "-nc", "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline", "--help", "-h", "--version", "-v",
-    "--continue", "-c", "--resume", "-r",
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne", "--no-mcp",
+    "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc", "--verbose",
+    "--approve", "-a", "--no-approve", "-na", "--offline", "--help", "-h", "--version", "-v", "--continue", "-c",
+    "--resume", "-r",
 ];
 /// Options that pick or create the session; waking passes `--session <file>`.
-const SESSION_FLAGS: &[&str] = &["-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "--name", "-n"];
+const SESSION_FLAGS: &[&str] =
+    &["-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "--name", "-n"];
 /// Restored from the session on resume; passing them again would override a
 /// model or thinking level switched in the session (Ctrl+P, /model).
 const SESSION_RESTORED: &[&str] = &["--model", "--provider", "--thinking"];
@@ -262,7 +264,12 @@ mod tests {
 
     #[test]
     fn resume_drops_pickers_prompt_and_restored_model() {
-        assert_eq!(resume_args(&v(&["--model", "sonnet", "--thinking", "high", "-c", "--session-dir", "/s", "fix it", "@a.md"])), v(&["--session-dir", "/s"]));
+        assert_eq!(
+            resume_args(&v(&[
+                "--model", "sonnet", "--thinking", "high", "-c", "--session-dir", "/s", "fix it", "@a.md"
+            ])),
+            v(&["--session-dir", "/s"])
+        );
         assert_eq!(
             resume_args(&v(&["--session", "abc", "-e", "./x.ts", "--tools", "read,bash", "-n", "My work"])),
             v(&["-e", "./x.ts", "--tools", "read,bash"])
@@ -272,13 +279,19 @@ mod tests {
 
     #[test]
     fn resume_keeps_model_needed_by_api_key() {
-        assert_eq!(resume_args(&v(&["--api-key", "k", "--model", "openai/gpt-4o", "hi"])), v(&["--api-key", "k", "--model", "openai/gpt-4o"]));
+        assert_eq!(
+            resume_args(&v(&["--api-key", "k", "--model", "openai/gpt-4o", "hi"])),
+            v(&["--api-key", "k", "--model", "openai/gpt-4o"])
+        );
     }
 
     #[test]
     fn resume_keeps_extension_flags_with_values() {
         // pi gives an unknown --flag the next argument unless it is an option or @file.
-        assert_eq!(resume_args(&v(&["--plan", "--mode", "text", "--color", "red", "go"])), v(&["--plan", "--mode", "text", "--color", "red"]));
+        assert_eq!(
+            resume_args(&v(&["--plan", "--mode", "text", "--color", "red", "go"])),
+            v(&["--plan", "--mode", "text", "--color", "red"])
+        );
         assert_eq!(resume_args(&v(&["--plan", "@f.md"])), v(&["--plan"]));
         assert_eq!(resume_args(&v(&["--x=1", "prompt"])), v(&["--x=1"]));
     }
@@ -302,7 +315,11 @@ mod tests {
         let two = PiState { work: vec!["tool bash".into(), "! make".into()], ..idle.clone() };
         assert_eq!(two.held_by(true).as_deref(), Some("running tool bash (+1)"));
         assert!(PiState { session_file: None, ..idle.clone() }.held_by(false).is_some());
-        assert!(PiState { session_file: Some(dir.join("missing").to_string_lossy().into()), ..idle }.held_by(false).is_some());
+        assert!(
+            PiState { session_file: Some(dir.join("missing").to_string_lossy().into()), ..idle }
+                .held_by(false)
+                .is_some()
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -312,8 +329,14 @@ mod tests {
         assert_eq!(session_args(&rep, &[]), Some(v(&["--session-dir", "/s", "--session", "abc"])));
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/s"])), Some(v(&["--session", "abc"])));
         // The reported directory wins over another the user gave.
-        assert_eq!(session_args(&rep, &v(&["--session-dir", "/old"])), Some(v(&["--session-dir", "/s", "--session", "abc"])));
-        assert_eq!(without_dirs(&v(&["--session-dir", "/old", "-e", "x", "--agent-dir=/a"]), &rep), v(&["-e", "x", "--agent-dir=/a"]));
+        assert_eq!(
+            session_args(&rep, &v(&["--session-dir", "/old"])),
+            Some(v(&["--session-dir", "/s", "--session", "abc"]))
+        );
+        assert_eq!(
+            without_dirs(&v(&["--session-dir", "/old", "-e", "x", "--agent-dir=/a"]), &rep),
+            v(&["-e", "x", "--agent-dir=/a"])
+        );
         // A value that looks like a directory flag is a value: the flag after it stays.
         let tricky_args = v(&["--system-prompt", "--session-dir=example", "--no-tools"]);
         assert_eq!(without_dirs(&tricky_args, &rep), tricky_args);

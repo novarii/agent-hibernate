@@ -57,7 +57,8 @@ pub fn plan(session_id: &str, cwd: &Path) -> Option<Plan> {
         return None;
     }
     // For testing: smaller conversations, sooner.
-    let min_tokens = crate::state::env("COMPACT_MIN_TOKENS").and_then(|v| v.trim().parse().ok()).unwrap_or(rules.min_tokens);
+    let min_tokens =
+        crate::state::env("COMPACT_MIN_TOKENS").and_then(|v| v.trim().parse().ok()).unwrap_or(rules.min_tokens);
     if last.tokens < min_tokens {
         return None;
     }
@@ -103,7 +104,8 @@ impl Rules {
 
 /// Claude's state file, where it caches its feature flags.
 fn claude_json() -> PathBuf {
-    PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").or_else(|| std::env::var_os("HOME")).unwrap_or_default()).join(".claude.json")
+    PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").or_else(|| std::env::var_os("HOME")).unwrap_or_default())
+        .join(".claude.json")
 }
 
 /// Start `claude -p --resume <id> /compact` in the background. Holds a
@@ -113,7 +115,13 @@ pub fn start(real: &Path, flags: &[String], session_id: &str, cwd: &Path) -> Opt
     let lock = File::create(runtime_dir().join("compact.lock")).ok()?;
     lock.try_lock().ok()?;
     let mut cmd = Command::new(real);
-    cmd.arg("-p").args(flags).args(["--resume", session_id, "/compact"]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg("-p")
+        .args(flags)
+        .args(["--resume", session_id, "/compact"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // Not the pane's agent: keep herdr's hooks and our own away from it.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("HERDR_") {
@@ -195,7 +203,8 @@ fn parse_tail(text: &str) -> Option<LastRequest> {
         }
         let u = &v["message"]["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        let tokens = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
+        let tokens =
+            n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
         let (Some(at), true) = (at, tokens > 0) else { continue };
         let c = &u["cache_creation"];
         if c["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
@@ -248,7 +257,10 @@ mod tests {
         use serde_json::json;
         assert_eq!(Rules::from_flag(&Value::Null, None), None); // not rolled out: Claude never compacts
         assert_eq!(Rules::from_flag(&json!({"mode": "log"}), None), None);
-        assert_eq!(Rules::from_flag(&json!({"mode": "compact"}), None), Some(Rules { min_tokens: 200_000, fire_at: 0.9 }));
+        assert_eq!(
+            Rules::from_flag(&json!({"mode": "compact"}), None),
+            Some(Rules { min_tokens: 200_000, fire_at: 0.9 })
+        );
         let flag = json!({"mode": "compact", "minTokens": 300_000, "fireAtFraction": 0.99});
         assert_eq!(Rules::from_flag(&flag, None), Some(Rules { min_tokens: 300_000, fire_at: 0.95 }));
         assert_eq!(Rules::from_flag(&flag, Some(50_000)).unwrap().min_tokens, 100_000);
@@ -262,8 +274,12 @@ mod tests {
 
     #[test]
     fn finds_the_last_request() {
-        let t = [assistant("1970-01-01T00:00:10Z", 1000, 50, 0), assistant("1970-01-01T00:00:20Z", 250_000, 0, 0)].join("\n");
-        assert_eq!(parse_tail(&t), Some(LastRequest { at: 20.0, tokens: 250_102, one_hour_cache: true, compacted_since: false, cwd: None }));
+        let t = [assistant("1970-01-01T00:00:10Z", 1000, 50, 0), assistant("1970-01-01T00:00:20Z", 250_000, 0, 0)]
+            .join("\n");
+        assert_eq!(
+            parse_tail(&t),
+            Some(LastRequest { at: 20.0, tokens: 250_102, one_hour_cache: true, compacted_since: false, cwd: None })
+        );
     }
 
     #[test]

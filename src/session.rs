@@ -42,7 +42,9 @@ use nix::unistd::Pid;
 use crate::pi::{self, PiState};
 use crate::proto::{self, StatusEvent};
 use crate::state::{Config, HookState, Status, now};
-use crate::term::{ENTERS, printable, replay_chunks, split_input, strip_escapes, strip_queries, strip_status_query, typed_preview};
+use crate::term::{
+    ENTERS, printable, replay_chunks, split_input, strip_escapes, strip_queries, strip_status_query, typed_preview,
+};
 use crate::{agy, args, compact, detect, draft, herdr, hook};
 
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
@@ -52,7 +54,12 @@ nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
 /// wait below a tenth as long. Unset (always, outside tests) it is 1.
 fn scale() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| crate::state::env("TIME_SCALE").and_then(|v| v.parse().ok()).filter(|v: &f64| *v > 0.0 && *v <= 1.0).unwrap_or(1.0))
+    *S.get_or_init(|| {
+        crate::state::env("TIME_SCALE")
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &f64| *v > 0.0 && *v <= 1.0)
+            .unwrap_or(1.0)
+    })
 }
 
 fn scaled(ms: u64) -> Duration {
@@ -97,12 +104,14 @@ fn draft_wait() -> Duration {
 }
 /// Turn off the terminal modes an agent may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
-const RESET_MODES: &str = "\x1b[<u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+const RESET_MODES: &str =
+    "\x1b[<u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
 /// A command line with a key, token or password on it.
 fn has_secret(argv: &[String]) -> bool {
     argv.iter().any(|a| {
         let name = a.split('=').next().unwrap_or("").trim_start_matches('-').to_lowercase();
-        a.starts_with('-') && (name.contains("key") || name.contains("token") || name.contains("password") || name.contains("secret"))
+        a.starts_with('-')
+            && (name.contains("key") || name.contains("token") || name.contains("password") || name.contains("secret"))
     })
 }
 
@@ -323,7 +332,8 @@ impl Child {
             }
             if claude && agents_panel_open(&self.screen_text()) {
                 self.queue.extend_from_slice(b"\x1b");
-                let rest: Vec<u8> = self.replay.drain(..).filter(|c| !ENTERS.contains(&c.as_slice())).flatten().collect();
+                let rest: Vec<u8> =
+                    self.replay.drain(..).filter(|c| !ENTERS.contains(&c.as_slice())).flatten().collect();
                 self.queue.extend_from_slice(&rest);
                 break;
             }
@@ -547,7 +557,9 @@ impl Session {
             Agent::Claude => "claude".to_string(),
             Agent::Pi => "pi".to_string(),
             Agent::Agy => "agy".to_string(),
-            Agent::Other => real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "agent".into()),
+            Agent::Other => {
+                real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "agent".into())
+            }
         };
         // A token is for the first process on the terminal that set it: us.
         // main took it out of the environment; the agent gets one of ours.
@@ -640,7 +652,14 @@ impl Session {
 
     /// Start `program` on a new PTY under a PTY leader. `waking`: a resume
     /// of the conversation that went to sleep.
-    fn spawn(&self, program: &Path, arg0: &str, user_args: &[String], cwd: Option<&Path>, waking: bool) -> Result<Child> {
+    fn spawn(
+        &self,
+        program: &Path,
+        arg0: &str,
+        user_args: &[String],
+        cwd: Option<&Path>,
+        waking: bool,
+    ) -> Result<Child> {
         // A directory the command needs and that is gone: not somewhere else.
         if let Some(dir) = cwd
             && !dir.is_dir()
@@ -808,7 +827,9 @@ impl Session {
                 let flags = if pending { PollFlags::POLLIN | PollFlags::POLLOUT } else { PollFlags::POLLIN };
                 fds.push(PollFd::new(unsafe { BorrowedFd::borrow_raw(fd) }, flags));
             }
-            let fast = matches!(self.phase, Phase::Waking(_)) || self.child().is_some_and(|c| !c.replay.is_empty()) || self.partial_at.is_some();
+            let fast = matches!(self.phase, Phase::Waking(_))
+                || self.child().is_some_and(|c| !c.replay.is_empty())
+                || self.partial_at.is_some();
             let timeout = if fast { WAKE_POLL } else { Duration::from_millis(250) };
             let _ = poll(&mut fds, PollTimeout::from(timeout.as_millis() as u16));
             let ready = |i: usize| fds.get(i).and_then(|f| f.revents()).is_some_and(|r| !r.is_empty());
@@ -1057,7 +1078,8 @@ impl Session {
                 // Shown after the reveal with nothing held, it is the user's
                 // to drive (a dialog it doesn't report); keys go to it.
                 let blocked = w.child.cb().status.blocked();
-                if w.revealed && (blocked || (w.held.is_empty() && !draft_pending)) && w.child.queue.len() < QUEUE_LIMIT {
+                if w.revealed && (blocked || (w.held.is_empty() && !draft_pending)) && w.child.queue.len() < QUEUE_LIMIT
+                {
                     w.child.queue.extend_from_slice(&keys);
                     w.child.flush();
                     self.last_key = now();
@@ -1151,11 +1173,16 @@ impl Session {
                 if w.revealed {
                     herdr::mark_asleep(&self.name);
                 }
-                let shown = if w.revealed { w.child.screen_text() } else { String::from_utf8_lossy(&w.output).into_owned() };
-                let why: Vec<String> = strip_escapes(&shown).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
+                let shown =
+                    if w.revealed { w.child.screen_text() } else { String::from_utf8_lossy(&w.output).into_owned() };
+                let why: Vec<String> =
+                    strip_escapes(&shown).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
                 let mut msg = format!("the resume exited ({code}) before it was ready");
                 for l in why.iter().rev().take(4).rev() {
-                    msg.push_str(&format!("\r\n  │ {}", l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()));
+                    msg.push_str(&format!(
+                        "\r\n  │ {}",
+                        l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()
+                    ));
                 }
                 say_wake_failed(&msg);
                 self.status.save();
@@ -1186,7 +1213,8 @@ impl Session {
             log(&format!("asleep with a draft of {} chars", d.len()));
         }
         if self.kind == Agent::Claude {
-            self.resume_mode = crate::state::transcript_path(&id).and_then(|t| crate::state::last_permission_mode(&t, &id));
+            self.resume_mode =
+                crate::state::transcript_path(&id).and_then(|t| crate::state::last_permission_mode(&t, &id));
             asleep.compact_plan = compact::plan(&id, &self.cwd);
             if let Some(p) = &asleep.compact_plan {
                 log(&format!("will compact {} tokens in {:.0}s", p.tokens, p.at - now()));
@@ -1269,7 +1297,9 @@ impl Session {
                 // Drop claude's status glyph (spinner, ✳) before the session title.
                 t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string()
             }
-            Agent::Other => self.child().map(|c| c.cb().title.trim().to_string()).unwrap_or_else(|| self.status.title.clone()),
+            Agent::Other => {
+                self.child().map(|c| c.cb().title.trim().to_string()).unwrap_or_else(|| self.status.title.clone())
+            }
         };
         if !t.is_empty() {
             t
@@ -1301,7 +1331,8 @@ impl Session {
             Agent::Claude => {
                 let hooks = self.hooks();
                 let started = !self.track_timers || hooks.session_starts > w.starts_before;
-                let same = Self::claude_session_id(&w.child, &hooks).is_some_and(|id| self.status.session_id.as_deref() == Some(id.as_str()));
+                let same = Self::claude_session_id(&w.child, &hooks)
+                    .is_some_and(|id| self.status.session_id.as_deref() == Some(id.as_str()));
                 // Its own prompt, not a picker or the agents panel.
                 started && same && at_prompt(&w.child.screen_text())
             }
@@ -1310,7 +1341,8 @@ impl Session {
                 // is the new pi's.
                 let st = self.pi_state();
                 let pid_ok = w.child.agent.is_some_and(|p| st.pid == p.as_raw() as u32);
-                let file_ok = self.pi_resume.as_ref().is_none_or(|(f, _)| st.session_file.as_deref() == Some(f.as_str()));
+                let file_ok =
+                    self.pi_resume.as_ref().is_none_or(|(f, _)| st.session_file.as_deref() == Some(f.as_str()));
                 let id_ok = self.status.session_id.is_some() && st.session_id == self.status.session_id;
                 pid_ok && st.starts > 0 && file_ok && id_ok && !st.busy && st.dialogs == 0
             }
@@ -1318,7 +1350,8 @@ impl Session {
                 // The prompt first: the conversation lookup runs lsof.
                 let pid = w.child.agent.map(|p| p.as_raw() as u32);
                 let want = self.agy_resume.as_ref().map(|(id, _)| id.clone());
-                agy::prompt(w.child.parser.screen()).is_some() && pid.is_some_and(|p| agy::open_conversations(p).as_slice() == want.as_slice())
+                agy::prompt(w.child.parser.screen()).is_some()
+                    && pid.is_some_and(|p| agy::open_conversations(p).as_slice() == want.as_slice())
             }
             // The command it reports now is the one it was resumed with.
             Agent::Other => {
@@ -1342,7 +1375,11 @@ impl Session {
         if blocked != w.blocked {
             w.blocked = blocked;
             if blocked && !w.revealed {
-                log(&format!("revealed after {:.2}s: {}", elapsed.as_secs_f64(), w.child.cb().status.held_by(&self.name).unwrap_or_default()));
+                log(&format!(
+                    "revealed after {:.2}s: {}",
+                    elapsed.as_secs_f64(),
+                    w.child.cb().status.held_by(&self.name).unwrap_or_default()
+                ));
             }
         }
         let timed_out = Instant::now() >= w.deadline;
@@ -1351,14 +1388,18 @@ impl Session {
         let quiet = self.last_output.elapsed() >= READY_QUIET;
         let resting = w.child.cb().status.resting();
         // The per-agent check reads files or lists processes: not every poll.
-        let check = quiet && resting && !blocked && w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        let check =
+            quiet && resting && !blocked && w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
         let ready = check && matches!(&self.phase, Phase::Waking(w) if self.at_resumed_prompt(w));
         // Stamped once the check has run, so the gap counts from its end.
         if check && let Phase::Waking(w) = &mut self.phase {
             w.checked_at = Some(Instant::now());
         }
         if crate::state::env("DEBUG_WAKE").is_some() {
-            log(&format!("check_ready {:.1}s quiet={quiet} resting={resting} blocked={blocked} ready={ready}", elapsed.as_secs_f64()));
+            log(&format!(
+                "check_ready {:.1}s quiet={quiet} resting={resting} blocked={blocked} ready={ready}",
+                elapsed.as_secs_f64()
+            ));
         }
         if ready {
             let mut paste = None;
@@ -1402,7 +1443,8 @@ impl Session {
         // is not where the keys were typed for: show it, and don't wait the
         // whole timeout. Until then an exit is still a failed wake, which
         // keeps the keys and the command they were for.
-        let elsewhere = self.kind == Agent::Other && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
+        let elsewhere = self.kind == Agent::Other
+            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
         if elsewhere && let Phase::Waking(w) = &mut self.phase {
             w.deadline = w.deadline.min(Instant::now() + scaled(3000));
             self.reveal();
@@ -1440,7 +1482,11 @@ impl Session {
             // Never put back later, into whatever it is on by then.
             let _ = std::fs::remove_file(draft::in_path(self.me));
             if !text.trim().is_empty() || draft.is_some() {
-                log(&format!("not ready by the timeout; {} held chars and a draft of {} left unsent", text.len(), draft.as_ref().map_or(0, String::len)));
+                log(&format!(
+                    "not ready by the timeout; {} held chars and a draft of {} left unsent",
+                    text.len(),
+                    draft.as_ref().map_or(0, String::len)
+                ));
                 let mut note = String::from("\r\n[agent-hibernate] not at the resumed prompt in time; not sent:");
                 for t in draft.iter().map(String::as_str).chain((!text.trim().is_empty()).then_some(text.as_str())) {
                     note.push_str(&format!("\r\n  {}", printable(t)));
@@ -1712,7 +1758,8 @@ impl Session {
                     Some(format!("{} has not reported how to resume it (OSC 7577)", self.name))
                 } else if self.resume_plan().is_none() {
                     Some("its resume command can't be run".into())
-                } else if self.last_prompt_key.max(c.replayed_text_at) > c.cb().status.worked_at || !c.replay.is_empty() {
+                } else if self.last_prompt_key.max(c.replayed_text_at) > c.cb().status.worked_at || !c.replay.is_empty()
+                {
                     // Only a turn it started after the last key says the
                     // prompt was sent; otherwise text may sit in it unsent.
                     Some("typed since its last turn".into())
@@ -2004,7 +2051,11 @@ impl Session {
         // A paste that wakes it arrives marked as one, and is replayed as one.
         s.push_str("\x1b[?2004h");
         let since = chrono_like(self.status.since);
-        let freed = if self.status.freed_kb > 0 { format!(" · freed {} MB", self.status.freed_kb / 1024) } else { String::new() };
+        let freed = if self.status.freed_kb > 0 {
+            format!(" · freed {} MB", self.status.freed_kb / 1024)
+        } else {
+            String::new()
+        };
         let cols = winsize().ws_col as usize;
         let session = self.status.session_id.as_deref().map(|id| format!("  session {id}")).unwrap_or_default();
         for line in [
@@ -2013,7 +2064,9 @@ impl Session {
             String::new(),
             session,
             format!("  asleep since {since}{freed}"),
-            compacted_at.map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t))).unwrap_or_default(),
+            compacted_at
+                .map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t)))
+                .unwrap_or_default(),
             String::new(),
         ]
         .into_iter()
@@ -2070,7 +2123,8 @@ impl Session {
                 argv.push("--resume".into());
                 // Started in a worktree (--worktree): resume there, not in the repo.
                 let worktree = self.in_worktree();
-                let cwd = worktree.then(|| crate::state::transcript_path(&id).and_then(|t| compact::last_cwd(&t))).flatten();
+                let cwd =
+                    worktree.then(|| crate::state::transcript_path(&id).and_then(|t| compact::last_cwd(&t))).flatten();
                 argv.push(id);
                 if worktree && cwd.is_none() {
                     return None; // never the repo in place of the worktree
@@ -2168,7 +2222,10 @@ impl Session {
                 let _ = std::fs::remove_file(draft::in_path(self.me));
             }
         }
-        log(&format!("resume with {program:?} {}", if has_secret(&argv) { "(arguments withheld)".to_string() } else { format!("{argv:?}") }));
+        log(&format!(
+            "resume with {program:?} {}",
+            if has_secret(&argv) { "(arguments withheld)".to_string() } else { format!("{argv:?}") }
+        ));
         match self.spawn(&program, &arg0, &argv, cwd.as_deref(), true) {
             Ok(child) => {
                 self.phase = Phase::Waking(Waking {
@@ -2213,7 +2270,9 @@ fn say_wake_failed(why: &str) {
 /// Claude's own prompt is what is on screen: its box with the `❯` input
 /// line, and not the agents panel, which draws a similar box.
 fn at_prompt(screen: &str) -> bool {
-    !agents_panel_open(screen) && detect::prompt_box_body(screen).is_some_and(|b| b.lines().next().is_some_and(|l| l.trim_start().starts_with('❯')))
+    !agents_panel_open(screen)
+        && detect::prompt_box_body(screen)
+            .is_some_and(|b| b.lines().next().is_some_and(|l| l.trim_start().starts_with('❯')))
 }
 
 /// Claude's agents panel, open for a new task: typing there and pressing
@@ -2235,7 +2294,9 @@ pub(crate) fn log(msg: &str) {
 
 /// A log line without the value of `--api-key` (pi) or similar flags.
 fn redact(msg: &str) -> String {
-    let re = regex::Regex::new(r#"(?i)("--?(?:api-key|token|password)",\s*")[^"]*"|(--?(?:api-key|token|password)[= ])\S+"#).unwrap();
+    let re =
+        regex::Regex::new(r#"(?i)("--?(?:api-key|token|password)",\s*")[^"]*"|(--?(?:api-key|token|password)[= ])\S+"#)
+            .unwrap();
     re.replace_all(msg, |c: &regex::Captures| match (c.get(1), c.get(2)) {
         (Some(p), _) => format!("{}***\"", p.as_str()),
         (_, Some(p)) => format!("{}***", p.as_str()),
@@ -2278,7 +2339,10 @@ mod tests {
 
     #[test]
     fn redacts_keys_in_logs() {
-        assert_eq!(redact(r#"resume with ["--api-key", "sk-123", "--session", "f"]"#), r#"resume with ["--api-key", "***", "--session", "f"]"#);
+        assert_eq!(
+            redact(r#"resume with ["--api-key", "sk-123", "--session", "f"]"#),
+            r#"resume with ["--api-key", "***", "--session", "f"]"#
+        );
         assert_eq!(redact("pi --api-key=sk-1 x"), "pi --api-key=*** x");
     }
 
@@ -2308,10 +2372,17 @@ mod tests {
 
     #[test]
     fn outer_reports_are_signed_and_clear_when_too_long() {
-        let r = proto::Resume { argv: vec!["pi".into(), "--session".into(), "x".into()], cwd: Some("/w".into()), pid: 9 };
+        let r =
+            proto::Resume { argv: vec!["pi".into(), "--session".into(), "x".into()], cwd: Some("/w".into()), pid: 9 };
         let rep = String::from_utf8(outer_report("abcdefghijklmnopqrstuvwxyz", 77, Some(&r))).unwrap();
-        assert!(rep.starts_with("\x1b]7577;pid=77:time=") && rep.contains(":argv=cGk=,") && rep.contains(":cwd=L3c=:mac="));
+        assert!(
+            rep.starts_with("\x1b]7577;pid=77:time=") && rep.contains(":argv=cGk=,") && rep.contains(":cwd=L3c=:mac=")
+        );
         let long = proto::Resume { argv: vec!["x".repeat(3000)], cwd: None, pid: 9 };
-        assert!(String::from_utf8(outer_report("abcdefghijklmnopqrstuvwxyz", 77, Some(&long))).unwrap().contains(":clear=1:mac="));
+        assert!(
+            String::from_utf8(outer_report("abcdefghijklmnopqrstuvwxyz", 77, Some(&long)))
+                .unwrap()
+                .contains(":clear=1:mac=")
+        );
     }
 }

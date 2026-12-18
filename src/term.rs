@@ -79,7 +79,11 @@ fn string_len(rest: &[u8]) -> Option<(usize, usize)> {
 /// `CSI 1;<mod> R` with a modifier of 2 to 16 is F3 with Shift, Ctrl or Alt;
 /// any other `CSI <row>;<col> R` is a cursor position report.
 fn is_modified_f3(params: &[u8]) -> bool {
-    params.strip_prefix(b"1;").and_then(|m| std::str::from_utf8(m).ok()).and_then(|m| m.parse::<u8>().ok()).is_some_and(|m| (2..=16).contains(&m))
+    params
+        .strip_prefix(b"1;")
+        .and_then(|m| std::str::from_utf8(m).ok())
+        .and_then(|m| m.parse::<u8>().ok())
+        .is_some_and(|m| (2..=16).contains(&m))
 }
 
 /// The agent's output without its OSC 7501 query, which the wrapper answers.
@@ -128,7 +132,8 @@ pub fn strip_queries(data: &[u8]) -> Vec<u8> {
             && let Some(n) = csi_len(rest)
         {
             let (params, fin) = (&rest[2..n - 1], rest[n - 1]);
-            if matches!(fin, b'c' | b'n') || (fin == b'u' && params == b"?") || (fin == b'p' && params.ends_with(b"$")) {
+            if matches!(fin, b'c' | b'n') || (fin == b'u' && params == b"?") || (fin == b'p' && params.ends_with(b"$"))
+            {
                 i += n;
                 continue;
             }
@@ -293,10 +298,16 @@ mod tests {
 
     #[test]
     fn replay_splits_enters() {
-        assert_eq!(replay_chunks(b"hi\rthere\x1b[13u"), vec![b"hi".to_vec(), b"\r".to_vec(), b"there".to_vec(), b"\x1b[13u".to_vec()]);
+        assert_eq!(
+            replay_chunks(b"hi\rthere\x1b[13u"),
+            vec![b"hi".to_vec(), b"\r".to_vec(), b"there".to_vec(), b"\x1b[13u".to_vec()]
+        );
         assert_eq!(replay_chunks(b"abc"), vec![b"abc".to_vec()]);
         // A paste is one chunk, its newlines included.
-        assert_eq!(replay_chunks(b"\x1b[200~a\rb\x1b[201~\r"), vec![b"\x1b[200~a\rb\x1b[201~".to_vec(), b"\r".to_vec()]);
+        assert_eq!(
+            replay_chunks(b"\x1b[200~a\rb\x1b[201~\r"),
+            vec![b"\x1b[200~a\rb\x1b[201~".to_vec(), b"\r".to_vec()]
+        );
     }
 
     #[test]

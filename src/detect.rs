@@ -193,8 +193,11 @@ pub fn refresh_in_background() {
         return;
     }
     let path = cache_path();
-    let fresh =
-        std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age < REFRESH_EVERY);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < REFRESH_EVERY);
     if fresh {
         return;
     }

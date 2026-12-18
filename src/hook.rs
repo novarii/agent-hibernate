@@ -82,10 +82,17 @@ pub(crate) fn apply(state: &mut HookState, event: &Value, now: f64) {
             let response = &event["tool_response"];
             match event["tool_name"].as_str().unwrap_or("") {
                 "ScheduleWakeup" => {
-                    state.wake_until = if input["stop"].as_bool() == Some(true) { 0.0 } else { now + input["delaySeconds"].as_f64().unwrap_or(3600.0) + 300.0 };
+                    state.wake_until = if input["stop"].as_bool() == Some(true) {
+                        0.0
+                    } else {
+                        now + input["delaySeconds"].as_f64().unwrap_or(3600.0) + 300.0
+                    };
                 }
                 "CronCreate" => {
-                    let id = response["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("unknown-{}", now as u64));
+                    let id = response["id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("unknown-{}", now as u64));
                     // Recurring jobs hold the session until CronDelete or
                     // their expiry; one-shot jobs delete themselves on firing.
                     let until = if input["recurring"].as_bool().unwrap_or(true) {

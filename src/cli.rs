@@ -44,7 +44,11 @@ fn status_table() -> String {
         return "no wrapped sessions running\n".into();
     }
     let mut out = String::new();
-    let _ = writeln!(out, "{:>8}  {:<6} {:<7} {:>7} {:>8}  {:<28} TITLE", "PID", "AGENT", "STATE", "FOR", "MEMORY", "HELD BY");
+    let _ = writeln!(
+        out,
+        "{:>8}  {:<6} {:<7} {:>7} {:>8}  {:<28} TITLE",
+        "PID", "AGENT", "STATE", "FOR", "MEMORY", "HELD BY"
+    );
     let (mut asleep, mut freed, mut used) = (0, 0u64, 0u64);
     for s in &sessions {
         let wrapper = rss_kb(s.pid);
@@ -108,7 +112,8 @@ fn watch() -> Result<()> {
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             // Trim to the terminal width so long titles don't wrap and break the table.
             let cols = term_cols();
-            let table: String = status_table().lines().map(|l| l.chars().take(cols).collect::<String>() + "\r\n").collect();
+            let table: String =
+                status_table().lines().map(|l| l.chars().take(cols).collect::<String>() + "\r\n").collect();
             write!(stdout, "\x1b[H\x1b[2J{table}\r\nq to close · refreshes every 2 s\r\n")?;
             stdout.flush()?;
             let mut fds = [PollFd::new(stdin, PollFlags::POLLIN)];
@@ -141,13 +146,18 @@ fn targets(sel: &[String]) -> Result<Vec<Status>> {
     }
     // `--current` is the herdr pane this runs in (or the focused one, for plugin actions).
     let current = std::env::var("HERDR_PANE_ID").ok();
-    let sel: Vec<String> = sel.iter().map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() }).collect();
+    let sel: Vec<String> =
+        sel.iter().map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() }).collect();
     let mut picked: Vec<Status> = vec![];
     for q in sel.iter().filter(|q| !q.is_empty()) {
         // An exact PID or pane first; a session id prefix only if it names one session.
-        let exact: Vec<&Status> = all.iter().filter(|s| *q == s.pid.to_string() || s.herdr_pane.as_deref() == Some(q.as_str())).collect();
-        let found =
-            if exact.is_empty() { all.iter().filter(|s| s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str()))).collect() } else { exact };
+        let exact: Vec<&Status> =
+            all.iter().filter(|s| *q == s.pid.to_string() || s.herdr_pane.as_deref() == Some(q.as_str())).collect();
+        let found = if exact.is_empty() {
+            all.iter().filter(|s| s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str()))).collect()
+        } else {
+            exact
+        };
         if found.len() > 1 && found.iter().all(|s| s.herdr_pane.as_deref() != Some(q.as_str())) {
             bail!("{q} matches {} sessions; use more of the id, or the PID", found.len());
         }
@@ -235,10 +245,15 @@ fn ours_or_missing(path: &Path) -> bool {
 /// A binary that prints "agent-hibernate <v>" or "claude-hibernate <v>" for --version.
 fn answers_as_us(path: &Path) -> bool {
     let Ok(real) = path.canonicalize() else { return true }; // dangling: an old install removed
-    std::process::Command::new(&real).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().is_ok_and(|o| {
-        let v = String::from_utf8_lossy(&o.stdout);
-        v.starts_with("agent-hibernate ") || v.starts_with("claude-hibernate ")
-    })
+    std::process::Command::new(&real)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            let v = String::from_utf8_lossy(&o.stdout);
+            v.starts_with("agent-hibernate ") || v.starts_with("claude-hibernate ")
+        })
 }
 
 /// Point `link` at `exe` in one step (a new link renamed over the old).
@@ -425,7 +440,9 @@ pub fn uninstall() -> Result<()> {
             }
         }
     }
-    println!("Running sessions keep their wrapper until they exit. Remove the PATH line from your shell rc if you added one.");
+    println!(
+        "Running sessions keep their wrapper until they exit. Remove the PATH line from your shell rc if you added one."
+    );
     Ok(())
 }
 
