@@ -226,6 +226,12 @@ fn parse_tail(text: &str) -> Option<LastRequest> {
     last.map(|l| LastRequest { one_hour_cache: one_hour, ..l })
 }
 
+/// The working directory of the conversation's last request (a worktree,
+/// say), if it still exists.
+pub fn last_cwd(transcript: &Path) -> Option<PathBuf> {
+    last_request(transcript)?.cwd.map(PathBuf::from).filter(|d| d.is_dir())
+}
+
 /// "2026-10-27T00:42:18.372Z" as Unix seconds.
 fn parse_time(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i32>().ok();

@@ -163,6 +163,7 @@ impl Detector {
 fn cache_path() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
         .join("agent-hibernate/agent-detection/claude.toml")
 }

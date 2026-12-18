@@ -23,14 +23,15 @@ pub const OSC_ENV: &str = "AGY_CLI_OSC7501";
 
 /// `agy <command>` subcommands, which never start an interactive session.
 const SUBCOMMANDS: &[&str] = &[
-    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "mcp", "mic-serve", "models",
-    "plugin", "plugins", "remote-control", "update", "usage",
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout", "mcp",
+    "mic-serve", "models", "plugin", "plugins", "remote-control", "server", "update", "usage",
 ];
 /// Flags that take a value (`-flag value` or `-flag=value`; Go's flag package
 /// accepts one or two dashes).
 const VALUE_FLAGS: &[&str] = &[
     "add-dir", "agent", "conversation", "r", "resume", "effort", "mode", "model", "project", "settings", "log-file",
     "print", "p", "prompt", "prompt-interactive", "i", "output-format", "print-timeout", "json-schema", "input-format",
+    "hub-port",
 ];
 /// Flags that pick the conversation or send a first prompt; waking passes
 /// `--conversation=<id>` instead.
@@ -60,7 +61,7 @@ pub fn wants_wrapping(args: &[String]) -> bool {
         let Some((name, inline)) = flag(&args[i]) else { break }; // flags end at the first argument
         i += 1;
         match name {
-            "p" | "print" | "prompt" | "h" | "help" | "v" | "version" | "remote-agent" => return false,
+            "p" | "print" | "prompt" | "h" | "help" | "v" | "version" | "remote-agent" | "hub" => return false,
             _ => {}
         }
         if inline.is_none() && VALUE_FLAGS.contains(&name) {
@@ -95,7 +96,14 @@ pub fn resume_args(args: &[String], mode: Option<&str>) -> Vec<String> {
 }
 
 pub fn remote_control(args: &[String]) -> bool {
-    args.iter().map_while(|a| flag(a)).any(|(n, v)| n == "remote-control" && v != Some("false"))
+    let mut i = 0;
+    while let Some((name, inline)) = args.get(i).and_then(|a| flag(a)) {
+        if name == "remote-control" && inline != Some("false") {
+            return true;
+        }
+        i += if inline.is_none() && VALUE_FLAGS.contains(&name) { 2 } else { 1 };
+    }
+    false
 }
 
 /// The last OSC 7501 report.
@@ -159,14 +167,14 @@ pub fn open_conversations(pid: u32) -> Vec<String> {
 /// Commands agy runs for the agent (in their own process group); MCP
 /// servers share agy's group.
 pub fn tool_processes(pid: u32) -> Vec<String> {
-    let Ok(o) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,args="]).output() else { return vec![] };
+    let Ok(o) = Command::new("ps").args(["-ww", "-A", "-o", "pid=,ppid=,pgid=,args="]).output() else { return vec!["(could not list processes)".into()] };
     let text = String::from_utf8_lossy(&o.stdout);
-    let rows: Vec<(u32, u32, u32, &str)> = text
+    let rows: Vec<(u32, u32, u32, String)> = text
         .lines()
         .filter_map(|l| {
             let mut it = l.split_whitespace();
             let (p, pp, g) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-            let args = l.trim_start().splitn(4, char::is_whitespace).nth(3).unwrap_or("").trim();
+            let args = l.split_whitespace().skip(3).collect::<Vec<_>>().join(" ");
             Some((p, pp, g, args))
         })
         .collect();
@@ -270,6 +278,12 @@ pub fn title(real: &std::path::Path, id: &str) -> Option<String> {
     cmd.args(["conversations", "list", "--limit", "0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // A title is nice to have: don't wait out an update for it.
     let mut child = crate::retry::spawn_now(&mut cmd).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+        out
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.try_wait().ok()?.is_none() {
         if Instant::now() > deadline {
@@ -279,9 +293,7 @@ pub fn title(real: &std::path::Path, id: &str) -> Option<String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    parse_title(&out, id)
+    parse_title(&reader.join().ok()?, id)
 }
 
 /// The TITLE column of `agy conversations list` for `id`.
@@ -393,5 +405,12 @@ mod tests {
         let mut p = parser(6, 40);
         p.process(b"Select a conversation\r\n  > abc");
         assert_eq!(prompt(p.screen()), None);
+    }
+
+    #[test]
+    fn remote_control_after_a_value_flag() {
+        assert!(remote_control(&v(&["--model", "m", "--remote-control"])));
+        assert!(!remote_control(&v(&["--model", "m"])));
+        assert!(!remote_control(&v(&["--remote-control=false"])));
     }
 }

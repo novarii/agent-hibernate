@@ -37,21 +37,49 @@ pub fn env(suffix: &str) -> Option<String> {
 
 fn runtime_dir_named(name: &str) -> PathBuf {
     let uid = unsafe { libc::getuid() };
-    match std::env::var_os("XDG_RUNTIME_DIR") {
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|b| Path::new(b).is_absolute()) {
         Some(base) => PathBuf::from(base).join(name),
         None => std::env::temp_dir().join(format!("{name}-{uid}")),
     }
 }
 
+/// A directory only this user can use: ours, not a symlink, mode 0700.
+/// Anything else (say, one another user planted in a shared /tmp) is refused.
+fn private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let Ok(m) = fs::symlink_metadata(dir) else { return false };
+    if !m.is_dir() || m.uid() != unsafe { libc::getuid() } {
+        return false;
+    }
+    if m.mode() & 0o077 != 0 {
+        return fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok();
+    }
+    true
+}
+
 pub fn runtime_dir() -> PathBuf {
-    let dir = runtime_dir_named("agent-hibernate");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = runtime_dir_named("agent-hibernate");
+        if private_dir(&dir) {
+            return dir;
+        }
+        // Someone else holds the usual name: use a fresh private one.
+        let alt = std::env::temp_dir().join(format!("agent-hibernate-{}-{}", unsafe { libc::getuid() }, std::process::id()));
+        if !private_dir(&alt) {
+            eprintln!("agent-hibernate: no private runtime directory ({} is not ours)", dir.display());
+            std::process::exit(1);
+        }
+        alt
+    })
+    .clone()
 }
 
 fn config_dir(name: &str) -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join(".config"))
         .join(name)
 }
@@ -74,9 +102,11 @@ pub fn legacy_shim_dir() -> PathBuf {
 pub fn migrate_legacy_config() {
     let new = config_path();
     let old = config_dir(LEGACY_NAME).join("config.toml");
-    if !new.exists() && old.is_file() {
+    if !new.exists()
+        && let Ok(text) = fs::read(&old)
+    {
         let _ = fs::create_dir_all(new.parent().unwrap_or(Path::new("/")));
-        let _ = fs::copy(&old, &new);
+        write_atomic(&new, &text);
     }
 }
 
@@ -217,23 +247,51 @@ impl Status {
 
     pub fn load_all() -> Vec<Status> {
         // Sessions the pre-rename binary started still write to its runtime dir.
-        let dirs = [runtime_dir(), runtime_dir_named(LEGACY_NAME)];
+        let legacy = runtime_dir_named(LEGACY_NAME);
+        let legacy_ok = fs::symlink_metadata(&legacy).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0
+        });
+        let dirs: Vec<PathBuf> = std::iter::once(runtime_dir()).chain(legacy_ok.then_some(legacy)).collect();
         let mut out: Vec<Status> = dirs
             .iter()
             .filter_map(|d| fs::read_dir(d).ok())
             .flat_map(|entries| entries.flatten())
-            .filter(|e| {
+            .filter_map(|e| {
                 let name = e.file_name();
-                let name = name.to_string_lossy();
-                name.ends_with(".json") && !name.ends_with(".hooks.json")
+                let pid: u32 = name.to_str()?.strip_suffix(".json")?.parse().ok()?;
+                let s = serde_json::from_str::<Status>(&fs::read_to_string(e.path()).ok()?).ok()?;
+                (s.pid == pid && pid > 1 && pid <= i32::MAX as u32).then_some(s)
             })
-            .filter_map(|e| fs::read_to_string(e.path()).ok())
-            .filter_map(|s| serde_json::from_str::<Status>(&s).ok())
-            .filter(|s| nix::sys::signal::kill(nix::unistd::Pid::from_raw(s.pid as i32), None).is_ok())
+            .filter(|s| is_wrapper_pid(s.pid))
             .collect();
         out.sort_by_key(|s| s.pid);
+        out.dedup_by_key(|s| s.pid);
         out
     }
+}
+
+/// A live process running this program (either name): not a stale status
+/// file whose PID now belongs to something else.
+fn is_wrapper_pid(pid: u32) -> bool {
+    if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err() {
+        return false;
+    }
+    let Ok(o) = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output() else {
+        return false;
+    };
+    let comm = String::from_utf8_lossy(&o.stdout);
+    let base = comm.trim().rsplit('/').next().unwrap_or("");
+    // Started through a shim, the process is named after the agent. Linux
+    // cuts names to 15 bytes ("claude-hibernat").
+    matches!(base, "agent-hibernate" | "claude-hibernate" | "claude-hibernat" | "claude" | "pi" | "agy") || exe_is_ours(pid)
+}
+
+fn exe_is_ours(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|e| e.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
+        .is_some_and(|n| n == "agent-hibernate" || n == LEGACY_NAME)
 }
 
 /// Where Claude Code keeps a session's conversation, if it has saved one.
@@ -289,14 +347,22 @@ pub fn session_open_elsewhere(session_id: &str, except: Option<u32>) -> bool {
         })
 }
 
-pub fn write_atomic(path: &Path, data: &[u8]) {
+pub fn write_atomic(path: &Path, data: &[u8]) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if let Ok(mut f) = File::create(&tmp)
-        && f.write_all(data).is_ok() {
-            let _ = fs::rename(&tmp, path);
-            return;
-        }
     let _ = fs::remove_file(&tmp);
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(data))
+        .and_then(|_| fs::rename(&tmp, path))
+        .is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
 }
 
 pub fn cleanup(pid: u32) {

@@ -119,7 +119,8 @@ fn watch() -> Result<()> {
             if poll(&mut fds, PollTimeout::from(2000u16)).unwrap_or(0) > 0 {
                 let mut buf = [0u8; 16];
                 let n = nix::unistd::read(0, &mut buf).unwrap_or(0);
-                if n == 0 || buf[..n].iter().any(|&b| matches!(b, b'q' | b'Q' | 3 | 27)) {
+                // Esc alone; an escape sequence (arrow keys, focus reports) starts with one too.
+                if n == 0 || buf[..n] == [27] || buf[..n].iter().any(|&b| matches!(b, b'q' | b'Q' | 3)) {
                     return Ok(());
                 }
             }
@@ -215,76 +216,104 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
     Ok(())
 }
 
+/// A shim we may replace: missing, or a symlink to this program (either name).
+fn ours_or_missing(path: &std::path::Path) -> bool {
+    let Ok(m) = path.symlink_metadata() else { return true };
+    m.file_type().is_symlink()
+        && std::fs::read_link(path).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME)
+}
+
+fn place_shim(exe: &std::path::Path, shim: &std::path::Path) -> Result<()> {
+    if !ours_or_missing(shim) {
+        bail!("{} exists and is not an agent-hibernate shim; move it away first", shim.display());
+    }
+    let _ = std::fs::remove_file(shim);
+    symlink(exe, shim)?;
+    println!("shim       {} -> {}", shim.display(), exe.display());
+    Ok(())
+}
+
 pub fn install(write_rc: bool) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let mut cfg = Config::load();
-    let real = find_real_claude(cfg.real_claude.as_deref(), Wait::No).context("could not find the real `claude` binary; install Claude Code first")?;
-    let dir = shim_dir();
-    std::fs::create_dir_all(&dir)?;
-    let shim = dir.join("claude");
-    let _ = std::fs::remove_file(&shim);
-    symlink(&exe, &shim)?;
-    println!("shim       {} -> {}", shim.display(), exe.display());
-    println!("real       {}", real.display());
-    // pi is optional: shim it only where it is installed.
-    let real_pi = find_real_pi(cfg.real_pi.as_deref(), Wait::No);
-    if let Some(real_pi) = &real_pi {
-        let pi_shim = dir.join("pi");
-        let _ = std::fs::remove_file(&pi_shim);
-        symlink(&exe, &pi_shim)?;
-        println!("shim       {} -> {}", pi_shim.display(), exe.display());
-        println!("real       {}", real_pi.display());
-    }
-    let real_agy = find_real_agy(cfg.real_agy.as_deref(), Wait::No);
-    if let Some(real_agy) = &real_agy {
-        let agy_shim = dir.join("agy");
-        let _ = std::fs::remove_file(&agy_shim);
-        symlink(&exe, &agy_shim)?;
-        println!("shim       {} -> {}", agy_shim.display(), exe.display());
-        println!("real       {}", real_agy.display());
-    }
-
-    // Shims a pre-rename install left behind: point them at this binary, so the
-    // PATH line that install wrote keeps working.
+    // Shims the pre-rename install left go to this binary first, so finding
+    // the real binaries below can't pick the old wrapper.
+    let legacy = legacy_shim_dir();
     for name in ["claude", "pi", "agy"] {
-        let old = legacy_shim_dir().join(name);
-        if old.symlink_metadata().is_ok() {
+        let old = legacy.join(name);
+        if old.symlink_metadata().is_ok() && ours_or_missing(&old) {
             let _ = std::fs::remove_file(&old);
             symlink(&exe, &old)?;
             println!("updated    {} -> {}", old.display(), exe.display());
         }
     }
+    let real = [
+        ("claude", find_real_claude(cfg.real_claude.as_deref(), Wait::No)),
+        ("pi", find_real_pi(cfg.real_pi.as_deref(), Wait::No)),
+        ("agy", find_real_agy(cfg.real_agy.as_deref(), Wait::No)),
+    ];
+    if real.iter().all(|(_, r)| r.is_none()) {
+        bail!("found none of claude, pi or agy; install one first");
+    }
+    let dir = shim_dir();
+    std::fs::create_dir_all(&dir)?;
+    for (name, r) in &real {
+        let Some(r) = r else { continue };
+        place_shim(&exe, &dir.join(name))?;
+        println!("real       {}", r.display());
+        // A pre-rename PATH line may come first: give it every shim too.
+        if legacy.is_dir() {
+            let old = legacy.join(name);
+            if old.symlink_metadata().is_err() {
+                symlink(&exe, &old)?;
+            }
+        }
+    }
 
     let path = config_path();
     if !path.exists() {
-        cfg.real_claude.get_or_insert_with(|| real.to_string_lossy().into_owned());
-        if let Some(p) = &real_pi {
-            cfg.real_pi.get_or_insert_with(|| p.to_string_lossy().into_owned());
-        }
-        if let Some(p) = &real_agy {
-            cfg.real_agy.get_or_insert_with(|| p.to_string_lossy().into_owned());
-        }
+        // From the environment only for this run, not saved.
+        cfg = toml::from_str("").unwrap_or_default();
+        let s = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        cfg.real_claude = s(&real[0].1);
+        cfg.real_pi = s(&real[1].1);
+        cfg.real_agy = s(&real[2].1);
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
         println!("config     {}", path.display());
     }
 
-    let line = format!("export PATH=\"{}:$PATH\"", dir.display()).replace(&std::env::var("HOME").unwrap_or_default(), "$HOME");
-    let on_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("claude"))
-        .find(|p| p.exists())
-        .is_some_and(|p| p == shim || p.canonicalize().ok().as_ref() == Some(&exe));
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut line = format!("export PATH=\"{}:$PATH\"", dir.display());
+    if !home.is_empty() {
+        line = line.replace(&home, "$HOME");
+    }
+    let installed: Vec<&str> = real.iter().filter(|(_, r)| r.is_some()).map(|(n, _)| *n).collect();
+    let on_path = installed.iter().all(|name| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join(name))
+            .find(|p| p.exists())
+            .is_some_and(|p| p.canonicalize().ok().as_ref() == Some(&exe))
+    });
+    let names = installed.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
     if on_path {
-        println!("\n`claude` already resolves to the shim. New sessions will hibernate when idle.");
+        println!("\n{names} already resolve to the shim. New sessions will hibernate when idle.");
     } else if write_rc {
         let rc = rc_file().context("unknown shell; add the PATH line yourself")?;
-        let existing = std::fs::read_to_string(&rc).unwrap_or_default();
-        if !existing.contains(&line) {
-            std::fs::write(&rc, format!("{existing}\n# agent-hibernate\n{line}\n"))?;
+        let existing = match std::fs::read(&rc) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => bail!("reading {}: {e}", rc.display()),
+        };
+        if !String::from_utf8_lossy(&existing).contains(&line) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&rc)?;
+            f.write_all(format!("\n# agent-hibernate\n{line}\n").as_bytes())?;
         }
-        println!("\nadded to {}. Open a new shell (or `source` it) and start `claude`.", rc.display());
+        println!("\nadded to {}. Open a new shell (or `source` it) and start {names}.", rc.display());
     } else {
-        println!("\nPut the shim ahead of the real claude on your PATH:\n\n    {line}\n");
+        println!("\nPut the shims ahead of the real {names} on your PATH:\n\n    {line}\n");
         if let Some(rc) = rc_file() {
             println!("Or run `agent-hibernate install --write-rc` to append it to {}.", rc.display());
         }
@@ -366,7 +395,7 @@ fn rc_file() -> Option<PathBuf> {
 pub fn uninstall() -> Result<()> {
     for name in ["claude", "pi", "agy"] {
         for shim in [shim_dir().join(name), legacy_shim_dir().join(name)] {
-            if std::fs::remove_file(&shim).is_ok() {
+            if shim.symlink_metadata().is_ok() && ours_or_missing(&shim) && std::fs::remove_file(&shim).is_ok() {
                 println!("removed {}", shim.display());
             }
         }

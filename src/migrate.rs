@@ -53,6 +53,9 @@ fn parse(args: &[String]) -> Result<Opts> {
             },
         }
     }
+    if args.iter().any(|a| a == "--only") && o.only.is_empty() {
+        bail!("--only needs at least one pane id");
+    }
     Ok(o)
 }
 
@@ -76,7 +79,7 @@ fn herdr_json(args: &[&str]) -> Result<Value> {
 }
 
 fn pane_text(pane: &str) -> String {
-    herdr(&["pane", "read", pane, "--source", "visible"]).unwrap_or_default()
+    herdr(&["pane", "read", pane, "--source", "visible"]).unwrap_or_default().replace("\r\n", "\n")
 }
 
 // ---------------------------------------------------------------- processes
@@ -98,6 +101,10 @@ fn is_wrapper(p: &Value) -> bool {
     let base = argv0.rsplit('/').next().unwrap_or("");
     let ours = |s: &str| s.contains("agent-hibernate") || s.contains(crate::state::LEGACY_NAME);
     if base.starts_with("python") || argv.iter().any(|a| ours(a)) {
+        return true;
+    }
+    // Started as plain `claude` through the shim (no /proc on macOS to ask).
+    if p["pid"].as_u64().is_some_and(|pid| crate::state::Status::load_all().iter().any(|s| u64::from(s.pid) == pid)) {
         return true;
     }
     // After an upgrade the old binary shows as "agent-hibernate (deleted)".
@@ -254,7 +261,7 @@ fn check(agent: &Value, later: bool) -> Verdict {
             }
             _ => {}
         }
-        if has_tool_processes(nix::unistd::Pid::from_raw(pid as i32)) {
+        if has_tool_processes(nix::unistd::Pid::from_raw(pid as i32)) != Some(false) {
             return Verdict::Skip("background shell running".into());
         }
     }
@@ -315,11 +322,20 @@ fn relaunch_command(p: &Plan, shim: &std::path::Path) -> String {
         cmd.push_str(&f);
     }
     cmd.push_str(" --resume ");
-    cmd.push_str(&p.session_id);
+    cmd.push_str(&shell_quote(&p.session_id));
     cmd
 }
 
 fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
+    // Checked again now: since the survey it may have started work, or the
+    // pane may run another conversation.
+    let agent = herdr_json(&["agent", "get", &p.pane]).context("reading the agent again")?;
+    match check(&agent["agent"], false) {
+        Verdict::Move(now) if now.pid == p.pid && now.session_id == p.session_id => {}
+        Verdict::Move(_) => bail!("the pane runs another claude now; left it"),
+        Verdict::Skip(why) => bail!("not moved: {why}"),
+        Verdict::Quiet => bail!("claude is gone from the pane"),
+    }
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM)
         .context("stopping claude")?;
     if !wait_until(Duration::from_secs(20), || !alive(p.pid)) {
@@ -363,9 +379,9 @@ const LATER_SETTLE: Duration = Duration::from_secs(4);
 
 /// Move the pane running `migrate` once its turn ends, from a process of
 /// its own session so it outlives that pane's claude.
-fn move_later(pane: &str) -> Result<()> {
+fn move_later(pane: &str, session_id: &str) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["__migrate-later", pane])
+    cmd.args(["__migrate-later", pane, session_id])
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -382,7 +398,7 @@ fn move_later(pane: &str) -> Result<()> {
 
 /// The helper: wait for the pane to pass every check, then move it. Gives
 /// up quietly if it doesn't within LATER_TIMEOUT.
-pub fn run_later(pane: &str) -> i32 {
+pub fn run_later(pane: &str, session_id: &str) -> i32 {
     let Ok(shim) = shim() else { return 1 };
     let start = Instant::now();
     let mut ready_since: Option<Instant> = None;
@@ -390,6 +406,10 @@ pub fn run_later(pane: &str) -> i32 {
         std::thread::sleep(Duration::from_secs(2));
         let Ok(agent) = herdr_json(&["agent", "get", pane]) else { return 1 }; // pane closed
         match check(&agent["agent"], false) {
+            Verdict::Move(p) if p.session_id != session_id => {
+                log(&format!("migrate {pane}: another conversation now; left it"));
+                return 0;
+            }
             Verdict::Move(p) => match ready_since {
                 None => ready_since = Some(Instant::now()),
                 Some(t) if t.elapsed() >= LATER_SETTLE => {
@@ -499,7 +519,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         println!("\nmoved {moved}, failed {failed}, skipped {skipped}");
     }
     if let (Some(p), Some(_)) = (&later, &shim) {
-        match move_later(&p.pane) {
+        match move_later(&p.pane, &p.session_id) {
             Ok(()) => println!("this pane moves once this turn ends (it resumes the same conversation)"),
             Err(e) => {
                 failed += 1;

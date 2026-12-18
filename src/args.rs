@@ -4,13 +4,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const SUBCOMMANDS: &[&str] = &[
-    "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp",
+    "accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp",
     "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview",
     "update", "upgrade",
 ];
 /// Not a local session to resume: print mode, help, and `--cloud`, which
 /// runs the session in the cloud and only attaches to it here.
-const NON_INTERACTIVE: &[&str] = &["-p", "--print", "-h", "--help", "-v", "--version", "--cloud"];
+const NON_INTERACTIVE: &[&str] = &["-p", "--print", "-h", "--help", "-v", "--version", "--cloud", "--bg", "--background", "--desktop"];
 /// Options that take one value (`<x>` or `[x]` in `claude --help`). Like
 /// commander, a following token that does not start with `-` is the value.
 const VALUE_FLAGS: &[&str] = &[
@@ -173,7 +173,13 @@ fn find_real(wait: Wait, name: &str, configured: Option<&str>, home_rel: &[&str]
 
 fn find_real_once(name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let not_me = |p: &Path| is_executable(p) && p.canonicalize().ok() != me;
+    // Not this binary, and not another copy of it (the pre-rename one, say):
+    // two wrappers could otherwise pick each other.
+    let not_me = |p: &Path| {
+        let real = p.canonicalize().ok();
+        let named = real.as_ref().and_then(|r| r.file_name()).is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME);
+        is_executable(p) && real != me && !named
+    };
     if let Some(c) = configured.map(PathBuf::from).filter(|p| not_me(p)) {
         return Some(c);
     }

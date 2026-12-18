@@ -32,8 +32,9 @@ async function report($: any, force: boolean) {
 /** The prompt box mounts after session.start: try until it takes the draft. */
 async function restore($: any) {
   const filled = await $.prompt.fill({ text: draft, mode: 'replace' })
-  if (filled.isFilled || ++tries >= 100) {
+  if (filled.isFilled || ++tries >= 60) {
     restored = filled.isFilled ? await $.clock.now() : -1
+    draft = '' // once: a later session.start in this process must not fill it again
     await report($, true)
     return
   }
@@ -55,7 +56,7 @@ export const register: Register = on => {
       }
       await $.env.set('AGENT_HIBERNATE_DRAFT_IN', undefined)
     }
-    if (draft) $.clock.after(0, () => void restore($))
+    if (draft && !restored) $.clock.after(0, () => void restore($))
     $.clock.every(1000, () => void report($, false))
     await report($, true)
     return r

@@ -15,6 +15,7 @@ fi
 bin=""
 for candidate in \
   "${AGENT_HIBERNATE_BIN:-}" \
+  "${CLAUDE_HIBERNATE_BIN:-}" \
   "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/agent-hibernate" \
   "$(command -v agent-hibernate 2>/dev/null || true)" \
   "${HERDR_PLUGIN_ROOT:-.}/target/release/agent-hibernate"; do

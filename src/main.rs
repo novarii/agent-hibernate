@@ -46,7 +46,7 @@ usage:
 fn shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `claude` not found (set real_claude in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("real `claude` not found (set real_claude in {})", state::config_path().display()))?;
     if !args::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("claude").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -57,7 +57,7 @@ fn shim(args: Vec<String>) -> anyhow::Result<i32> {
 fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_pi(cfg.real_pi.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `pi` not found (set real_pi in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("real `pi` not found (set real_pi in {})", state::config_path().display()))?;
     if !pi::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("pi").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -68,7 +68,7 @@ fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
 fn agy_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_agy(cfg.real_agy.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `agy` not found (set real_agy in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("real `agy` not found (set real_agy in {})", state::config_path().display()))?;
     if !agy::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("agy").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -76,10 +76,35 @@ fn agy_shim(args: Vec<String>) -> anyhow::Result<i32> {
     session::Session::new(session::Agent::Agy, real, args)?.run()
 }
 
+/// Exec the real agent with arguments as given; only for shim names.
+fn passthrough(invoked_as: &str, args: &[std::ffi::OsString]) -> i32 {
+    let cfg = state::Config::load();
+    let real = match invoked_as {
+        "claude" => args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::ForUpdate),
+        "pi" => args::find_real_pi(cfg.real_pi.as_deref(), args::Wait::ForUpdate),
+        "agy" => args::find_real_agy(cfg.real_agy.as_deref(), args::Wait::ForUpdate),
+        _ => {
+            eprintln!("agent-hibernate: arguments must be UTF-8");
+            return 2;
+        }
+    };
+    let Some(real) = real else {
+        eprintln!("agent-hibernate: real `{invoked_as}` not found");
+        return 127;
+    };
+    let err = retry::exec(std::process::Command::new(&real).arg0(invoked_as).args(args));
+    eprintln!("agent-hibernate: exec {}: {err}", real.display());
+    126
+}
+
 fn main() {
-    let mut argv = std::env::args();
-    let argv0 = argv.next().unwrap_or_default();
-    let rest: Vec<String> = argv.collect();
+    let mut argv = std::env::args_os();
+    let argv0 = argv.next().unwrap_or_default().to_string_lossy().into_owned();
+    let raw: Vec<std::ffi::OsString> = argv.collect();
+    // Arguments that aren't UTF-8 (a file name, say): never wrap, run the real one as is.
+    let Some(rest) = raw.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+        std::process::exit(passthrough(Path::new(&argv0).file_name().and_then(|n| n.to_str()).unwrap_or(""), &raw));
+    };
     let invoked_as = Path::new(&argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
     state::migrate_legacy_config();
 
@@ -96,11 +121,12 @@ fn main() {
             "pi" => pi_shim(tail),
             "agy" => agy_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
-            "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),
+            "__migrate-later" if tail.len() == 2 => Ok(migrate::run_later(&tail[0], &tail[1])),
             "__detect" => {
                 // Debug: classify a screen read from stdin; optional window title arg.
                 let mut screen = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut screen).ok();
+                let screen = screen.replace("\r\n", "\n");
                 let d = detect::claude().detect(&screen, tail.first().map(String::as_str).unwrap_or(""));
                 println!("{:?} {}", d.state, d.rule.unwrap_or_default());
                 Ok(0)

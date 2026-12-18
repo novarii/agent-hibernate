@@ -104,11 +104,17 @@ pub fn preview(text: &str, cols: usize, max: usize) -> Vec<String> {
     out
 }
 
-/// Text for a terminal paste: bracketed when the program asked for it, so
-/// newlines are never taken as Enter.
+/// Text for a terminal paste, never submitted: bracketed when the program
+/// asked for it, so newlines aren't Enter; otherwise newlines become spaces.
+/// Control characters (a stray paste-end marker among them) are dropped.
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = text.replace("\r\n", "\n").replace('\n', "\r");
-    if bracketed { format!("\x1b[200~{body}\x1b[201~").into_bytes() } else { body.into_bytes() }
+    let text = text.replace("\r\n", "\n");
+    let clean: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~", clean.replace('\n', "\r")).into_bytes()
+    } else {
+        clean.replace('\n', " ").into_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +138,7 @@ mod tests {
     #[test]
     fn pastes_with_brackets() {
         assert_eq!(paste("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
-        assert_eq!(paste("a\nb", false), b"a\rb");
+        assert_eq!(paste("a\nb", false), b"a b");
+        assert_eq!(paste("a\x1b[201~b", true), b"\x1b[200~a[201~b\x1b[201~");
     }
 }

@@ -25,10 +25,18 @@ const VALUE_FLAGS: &[&str] = &[
     "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--name", "-n",
     "--session", "--session-id", "--fork", "--session-dir", "--models", "--tools", "-t",
     "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill",
-    "--prompt-template", "--theme",
+    "--prompt-template", "--theme", "--agent-dir",
 ];
 /// Options that take the next argument unless it looks like an option.
 const OPTIONAL_VALUE_FLAGS: &[&str] = &["--mode", "--use-theme", "--tui-mode", "--list-models", "--print", "-p"];
+/// pi's own options that take no value. Any other `--x` is an extension
+/// flag, which pi gives the next argument as a value.
+const BOOL_FLAGS: &[&str] = &[
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne", "--no-mcp",
+    "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
+    "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline", "--help", "-h", "--version", "-v",
+    "--continue", "-c", "--resume", "-r",
+];
 /// Options that pick or create the session; waking passes `--session <file>`.
 const SESSION_FLAGS: &[&str] = &["-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "--name", "-n"];
 /// Restored from the session on resume; passing them again would override a
@@ -49,6 +57,7 @@ pub fn wants_wrapping(args: &[String]) -> bool {
                 return false;
             }
             "--mode" if it.peek().is_some_and(|m| *m == "json" || *m == "rpc") => return false,
+            "--mode=json" | "--mode=rpc" => return false,
             _ => {}
         }
     }
@@ -78,6 +87,8 @@ pub fn resume_args(args: &[String]) -> Vec<String> {
             next.is_some()
         } else if OPTIONAL_VALUE_FLAGS.contains(&a) {
             next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
+        } else if BOOL_FLAGS.contains(&a) {
+            false
         } else if a.starts_with("--") && !a.contains('=') {
             // An extension flag: pi gives it the next argument as a value.
             next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
@@ -235,5 +246,12 @@ mod tests {
         assert!(PiState { session_file: None, ..idle.clone() }.held_by(false).is_some());
         assert!(PiState { session_file: Some(dir.join("missing").to_string_lossy().into()), ..idle }.held_by(false).is_some());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boolean_flags_do_not_take_the_prompt() {
+        assert_eq!(resume_args(&v(&["--no-tools", "do something"])), v(&["--no-tools"]));
+        assert_eq!(resume_args(&v(&["--verbose", "fix X"])), v(&["--verbose"]));
+        assert_eq!(resume_args(&v(&["--my-ext", "val", "fix X"])), v(&["--my-ext", "val"]));
     }
 }

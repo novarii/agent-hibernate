@@ -55,6 +55,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Screen changes closer together than this are one burst of activity.
 const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
+/// Keys typed this recently always keep a session awake: the agent's own
+/// report of its prompt may not have caught up with them.
+const RECENT_INPUT_SECS: f64 = 3.0;
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
@@ -266,6 +269,14 @@ pub struct Session {
     /// Unsent text the prompt held when the session went to sleep: shown on
     /// the sleep screen and put back on wake.
     draft: Option<String>,
+    /// Keys typed, or a wake asked for, while the agent was exiting to sleep.
+    stopping_input: Vec<u8>,
+    wake_when_down: bool,
+}
+
+/// Text safe to print: control characters (escape sequences) become spaces.
+fn printable(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 fn stdin() -> BorrowedFd<'static> {
@@ -316,14 +327,15 @@ fn child_of(parent: Pid) -> Option<Pid> {
 }
 
 /// Background Bash/Monitor commands run as `bash -c source
-/// .../shell-snapshots/...` under claude; MCP servers do not.
-pub(crate) fn has_tool_processes(pid: Pid) -> bool {
-    let Ok(o) = Command::new("ps").args(["-A", "-o", "ppid=,args="]).output() else { return false };
-    String::from_utf8_lossy(&o.stdout).lines().any(|l| {
-        let l = l.trim_start();
-        let (ppid, args) = l.split_once(' ').unwrap_or((l, ""));
-        ppid == pid.to_string() && args.contains("shell-snapshots")
-    })
+/// .../shell-snapshots/...` under claude; MCP servers do not. `None` when
+/// the process list can't be read.
+pub(crate) fn has_tool_processes(pid: Pid) -> Option<bool> {
+    // -ww: never cut the command line to the terminal width (Linux procps).
+    let o = Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+        let mut it = l.split_whitespace();
+        it.next() == Some(&pid.to_string()) && l.contains("shell-snapshots")
+    }))
 }
 
 impl Session {
@@ -372,6 +384,8 @@ impl Session {
             agy_checked: None,
             agy_title_at: None,
             draft: None,
+            stopping_input: vec![],
+            wake_when_down: false,
         })
     }
 
@@ -396,6 +410,9 @@ impl Session {
     fn spawn(&mut self, claude_args: &[String], cwd: Option<&std::path::Path>) -> Result<()> {
         let ws = winsize();
         let pty = openpty(Some(&ws), None)?;
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))?;
+        }
         let mut argv: Vec<String> = vec![];
         if self.track_timers {
             argv.push("--settings".into());
@@ -417,6 +434,10 @@ impl Session {
         argv.extend_from_slice(claude_args);
         // A report is this process's: never one left by the one before.
         let _ = std::fs::remove_file(draft::out_path(self.me));
+        if self.child.is_none() && !self.asleep && self.waking.is_none() {
+            // First start: nothing a dead wrapper with this PID left counts.
+            crate::state::cleanup(self.me);
+        }
         let slave = pty.slave;
         // A leader process owns the PTY session and runs claude beneath it;
         // see leader.rs for why claude cannot lead the session itself.
@@ -520,8 +541,12 @@ impl Session {
                 && let Some(code) = self.reap() {
                     return code;
                 }
-            if take(&signals.wake_now) && self.asleep {
-                self.wake(vec![]);
+            if take(&signals.wake_now) {
+                if self.asleep {
+                    self.wake(vec![]);
+                } else if self.child.as_ref().is_some_and(|c| c.stopping_since.is_some()) {
+                    self.wake_when_down = true;
+                }
             }
             if take(&signals.sleep_now) {
                 self.try_hibernate(true);
@@ -579,12 +604,16 @@ impl Session {
             && !w.revealed {
             w.held_input.extend_from_slice(data);
             self.draw_waking_screen();
-        } else if let Some(child) = &self.child
-            && child.stopping_since.is_none() {
+        } else if let Some(child) = &self.child {
+            if child.stopping_since.is_none() {
                 write_all(child.master.as_raw_fd(), data);
                 self.last_activity = Instant::now();
                 self.last_input_at = now();
+            } else {
+                // Going to sleep: keep the keys; they wake it once it's down.
+                self.stopping_input.extend_from_slice(&without_terminal_reports(data));
             }
+        }
     }
 
     fn resize(&mut self) {
@@ -646,6 +675,10 @@ impl Session {
         self.draw_sleep_screen();
         herdr::mark_asleep(self.agent.name());
         self.status.save();
+        let keys = std::mem::take(&mut self.stopping_input);
+        if !keys.is_empty() || std::mem::take(&mut self.wake_when_down) {
+            self.wake(keys);
+        }
         None
     }
 
@@ -686,7 +719,11 @@ impl Session {
                 }
             }
         }
+        if let Some(agent) = self.child.as_ref().and_then(|c| c.claude) {
+            let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
+        }
         let _ = kill(pid, Signal::SIGKILL);
+        let _ = waitpid(pid, None);
         128 + sig as i32
     }
 
@@ -814,6 +851,10 @@ impl Session {
         if let Some(c) = &mut self.child
             && let Some(since) = c.stopping_since {
                 if since.elapsed() >= KILL_GRACE {
+                    // The agent runs in its own process group under the leader.
+                    if let Some(agent) = c.claude {
+                        let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
+                    }
                     let _ = kill(c.pid, Signal::SIGKILL);
                 }
                 return;
@@ -848,7 +889,8 @@ impl Session {
         let compacting = hooks.compacting(now());
         if hooks.compact_started > self.compact_seen {
             self.compact_seen = hooks.compact_started;
-            let started = Instant::now() - Duration::from_secs_f64((now() - hooks.compact_started).max(0.0));
+            let ago = Duration::from_secs_f64((now() - hooks.compact_started).max(0.0));
+            let started = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
             if self.last_input_at < hooks.compact_started && self.last_activity + BURST_GAP > started {
                 self.last_activity = self.prev_activity.min(self.last_activity);
             }
@@ -970,7 +1012,9 @@ impl Session {
 
     /// Why agy must stay awake, from its reports, process tree and screen.
     fn agy_held_by(&self) -> Option<String> {
-        let pid = self.child.as_ref().and_then(|c| c.claude)?.as_raw() as u32;
+        let Some(pid) = self.child.as_ref().and_then(|c| c.claude).map(|p| p.as_raw() as u32) else {
+            return Some("agy not started yet".into());
+        };
         let report = self.parser.callbacks().agy.clone();
         let Some(report) = report else {
             return Some("agy has not reported its state (needs agy 1.4+)".into());
@@ -1043,13 +1087,24 @@ impl Session {
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
         }
+        // Keys just typed may not have reached the agent's own report yet.
+        if now() - self.last_input_at < RECENT_INPUT_SECS {
+            return Some("typing".into());
+        }
+        // Not yet known which process is the agent: none of its checks can run.
+        let Some(agent_pid) = self.child.as_ref().and_then(|c| c.claude) else {
+            return Some(format!("{} not started yet", self.agent.name()));
+        };
         if self.agent == Agent::Agy {
             return self.agy_held_by();
         }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
-            let draft_ok = self.cfg.sleep_with_draft && st.polled_at >= self.last_input_at;
-            if let Some(why) = st.held_by(draft_ok) {
+            // A report from before the last key can't vouch for the editor.
+            if st.polled_at < self.last_input_at {
+                return Some("typing".into());
+            }
+            if let Some(why) = st.held_by(self.cfg.sleep_with_draft) {
                 return Some(why);
             }
             return None;
@@ -1070,10 +1125,12 @@ impl Session {
         if !timers.is_empty() {
             return Some(timers.join(", "));
         }
+        if hooks.compacting(now()) {
+            return Some("claude compacting".into());
+        }
         // Remote Control reaches the session through this process, from
         // claude.ai or the phone; asleep, it would show as offline.
-        let claude = self.child.as_ref().and_then(|c| c.claude);
-        if claude.and_then(|p| crate::state::claude_registry(p.as_raw() as u32))
+        if crate::state::claude_registry(agent_pid.as_raw() as u32)
             .is_some_and(|r| r["bridgeSessionId"].is_string())
         {
             return Some("Remote Control is on".into());
@@ -1086,22 +1143,27 @@ impl Session {
                 None => format!("claude {state}"),
             });
         }
-        // Typed since the last submitted prompt: unless the prompt box is
-        // visibly empty, assume a draft is waiting.
+        // An unknown screen also reads as idle: only sleep with the prompt
+        // box in view, not under a dialog or panel the rules don't know.
+        let text = self.screen_text();
+        let Some(body) = detect::prompt_box_body(&text) else {
+            return Some("no prompt box on screen".into());
+        };
+        // Unless the prompt box is visibly empty, assume a draft is waiting.
         // With the mod's report of the box, newer than the last key, the
         // draft sleeps and comes back with the session.
-        if self.last_input_at > hooks.last_submit {
-            let text = self.screen_text();
-            let empty = detect::prompt_box_body(&text)
-                .is_some_and(detect::prompt_is_empty);
-            if !empty && let Some(why) = self.claude_draft_hold() {
+        if !detect::prompt_is_empty(body) || self.last_input_at > hooks.last_submit {
+            let report_empty = draft::ClaudeReport::load(&draft::out_path(self.me))
+                .is_some_and(|r| r.at / 1000.0 >= self.last_input_at && r.text.trim().is_empty());
+            if !report_empty && let Some(why) = self.claude_draft_hold() {
                 return Some(why);
             }
         }
-        if self.child.as_ref().and_then(|c| c.claude).is_some_and(has_tool_processes) {
-            return Some("background shell".into());
+        match has_tool_processes(agent_pid) {
+            Some(false) => None,
+            Some(true) => Some("background shell".into()),
+            None => Some("could not list processes".into()),
         }
-        None
     }
 
     /// While asleep, compact the conversation when Claude would have, had it
@@ -1159,14 +1221,14 @@ impl Session {
     fn stop_compacting(&mut self) {
         let Some((mut child, _lock)) = self.compactor.take() else { return };
         let pid = Pid::from_raw(child.id() as i32);
-        let _ = kill(pid, Signal::SIGTERM);
+        let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGTERM); // its own session (setsid)
         for _ in 0..40 {
             if child.try_wait().ok().flatten().is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = child.kill();
+        let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGKILL);
         let _ = child.wait();
         log("compaction stopped");
         self.status.held_by = None;
@@ -1250,7 +1312,7 @@ impl Session {
     }
 
     fn draw_sleep_screen(&self) {
-        let title = &self.status.title;
+        let title = &printable(&self.status.title);
         let mut s = String::new();
         // Undo the modes claude left on: kitty keyboard, bracketed paste,
         // mouse reporting, alternate screen; then show the cursor and clear.
@@ -1293,7 +1355,7 @@ impl Session {
     fn draw_waking_screen(&self) {
         let cols = winsize().ws_col as usize;
         let held = self.waking.as_ref().map(|w| typed_preview(&w.held_input)).unwrap_or_default();
-        let mut s = format!("\x1b]0;⠂ {}\x07\x1b[2J\x1b[H\r\n✻ Resuming session…\r\n", self.status.title);
+        let mut s = format!("\x1b]0;⠂ {}\x07\x1b[2J\x1b[H\r\n✻ Resuming session…\r\n", printable(&self.status.title));
         if !held.is_empty() {
             // Keep the end of long input in view.
             let room = cols.saturating_sub(4).max(1);
@@ -1322,8 +1384,11 @@ impl Session {
             Agent::Claude => {
                 let mut argv = args::for_resume(&self.args, self.resume_mode.as_deref(), &hooks.added_dirs);
                 argv.push("--resume".into());
+                // Started in a worktree (--worktree): resume there, not in the repo.
+                let worktree = self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="));
+                let cwd = worktree.then(|| crate::state::transcript_path(&id).and_then(|t| compact::last_cwd(&t))).flatten();
                 argv.push(id);
-                (argv, None)
+                (argv, cwd)
             }
             Agent::Pi => {
                 let Some((file, cwd)) = self.pi_resume.clone() else { return };
@@ -1355,8 +1420,10 @@ impl Session {
         self.draw_waking_screen();
         if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
             self.waking = None;
-            out(format!("\r\nagent-hibernate: could not resume: {e:#}\r\n").as_bytes());
+            out(format!("\r\nagent-hibernate: could not resume: {e:#}\r\n  press a key to try again; Ctrl+C twice to quit\r\n").as_bytes());
             self.asleep = true;
+            self.status.asleep = true;
+            self.status.save();
             return;
         }
         self.status.since = now();

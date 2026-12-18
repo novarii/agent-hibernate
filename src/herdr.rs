@@ -10,7 +10,8 @@ pub fn pane() -> Option<String> {
 }
 
 fn herdr(args: &[&str]) {
-    let _ = Command::new("herdr").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into());
+    let _ = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// A toast in herdr, for results of plugin actions (which have no terminal).
