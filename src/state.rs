@@ -88,7 +88,6 @@ pub fn runtime_dir() -> PathBuf {
         if private_dir(&dir) {
             return dir;
         }
-        // Someone else holds the usual name: use a fresh private one.
         // Someone else holds the usual name: the same private fallback for
         // every process of this user, so `status` still finds the sessions.
         let home_dir = home().join(".local/state/agent-hibernate/run");

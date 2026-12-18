@@ -468,6 +468,14 @@ impl Child {
         self.flush();
     }
 
+    /// SIGKILL the leader, and the agent with its own process group beneath it.
+    fn kill(&self) {
+        if let Some(agent) = self.agent {
+            let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
+        }
+        let _ = kill(self.leader, Signal::SIGKILL);
+    }
+
     /// Keys on their way that the agent never took (its own queries' replies dropped).
     fn untaken(self) -> Vec<u8> {
         let mut all = self.queue;
@@ -1264,13 +1272,9 @@ impl Session {
                 }
             }
             Phase::Asleep(a) => {
-                if a.failed > 0 && !keys.is_empty() && keys.iter().all(|k| *k == 0x03) {
-                    if keys.len() >= 2 {
-                        self.quit = true;
-                        return;
-                    }
-                    // After a failed resume, Ctrl+C twice leaves.
-                    if a.ctrl_c_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                // After a failed resume, Ctrl+C twice leaves.
+                if a.failed > 0 && keys.iter().all(|k| *k == 0x03) {
+                    if keys.len() >= 2 || a.ctrl_c_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                         self.quit = true;
                         return;
                     }
@@ -1441,10 +1445,10 @@ impl Session {
                 }
             }
         }
-        if let Some(agent) = self.child_mut().and_then(Child::agent_pid) {
-            let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
+        if let Some(c) = self.child_mut() {
+            c.agent_pid();
+            c.kill();
         }
-        let _ = kill(leader, Signal::SIGKILL);
         let _ = waitpid(leader, None);
         128 + sig as i32
     }
@@ -1683,11 +1687,7 @@ impl Session {
             }
             Phase::Stopping { child, since, .. } => {
                 if since.elapsed() >= scaled(KILL_GRACE_MS) {
-                    // The agent runs in its own process group under the leader.
-                    if let Some(agent) = child.agent {
-                        let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
-                    }
-                    let _ = kill(child.leader, Signal::SIGKILL);
+                    child.kill();
                 }
                 return;
             }

@@ -46,44 +46,34 @@ fn flag(arg: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
+/// The flags before the first argument (the prompt), each as its name, its
+/// inline value, and the arguments it takes up (with a separate value).
+fn flags(args: &[String]) -> Vec<(&str, Option<&str>, &[String])> {
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some((name, inline)) = args.get(i).and_then(|a| flag(a)) {
+        let n = if inline.is_none() && VALUE_FLAGS.contains(&name) { 2 } else { 1 };
+        out.push((name, inline, &args[i..(i + n).min(args.len())]));
+        i += n;
+    }
+    out
+}
+
 /// Only interactive TTY sessions on this machine can be resumed.
 pub fn wants_wrapping(args: &[String]) -> bool {
-    if !crate::args::tty() || args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
-        return false;
-    }
-    let mut i = 0;
-    while i < args.len() {
-        let Some((name, inline)) = flag(&args[i]) else { break }; // flags end at the first argument
-        i += 1;
-        match name {
-            "p" | "print" | "prompt" | "h" | "help" | "v" | "version" | "remote-agent" | "hub" => return false,
-            _ => {}
-        }
-        if inline.is_none() && VALUE_FLAGS.contains(&name) {
-            i += 1;
-        }
-    }
-    true
+    crate::args::tty()
+        && !args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str()))
+        && !flags(args).iter().any(|(n, _, _)| matches!(*n, "p" | "print" | "prompt" | "h" | "help" | "v" | "version" | "remote-agent" | "hub"))
 }
 
 /// The user's flags without the conversation pickers, the first prompt and
 /// `--mode` (replaced by the mode the session was in, when known).
 pub fn resume_args(args: &[String], mode: Option<&str>) -> Vec<String> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < args.len() {
-        let Some((name, inline)) = flag(&args[i]) else { break }; // the rest is the prompt
-        let mut group = vec![args[i].clone()];
-        i += 1;
-        if inline.is_none() && VALUE_FLAGS.contains(&name) && i < args.len() {
-            group.push(args[i].clone());
-            i += 1;
-        }
-        let replaced = name == "mode" && mode.is_some();
-        if !SESSION_FLAGS.contains(&name) && !replaced {
-            out.extend(group);
-        }
-    }
+    let mut out: Vec<String> = flags(args)
+        .into_iter()
+        .filter(|(name, _, _)| !(SESSION_FLAGS.contains(name) || (*name == "mode" && mode.is_some())))
+        .flat_map(|(_, _, group)| group.iter().cloned())
+        .collect();
     if let Some(m) = mode.filter(|m| *m != "default") {
         out.push(format!("--mode={m}"));
     }
@@ -91,14 +81,7 @@ pub fn resume_args(args: &[String], mode: Option<&str>) -> Vec<String> {
 }
 
 pub fn remote_control(args: &[String]) -> bool {
-    let mut i = 0;
-    while let Some((name, inline)) = args.get(i).and_then(|a| flag(a)) {
-        if name == "remote-control" && inline != Some("false") {
-            return true;
-        }
-        i += if inline.is_none() && VALUE_FLAGS.contains(&name) { 2 } else { 1 };
-    }
-    false
+    flags(args).iter().any(|(name, inline, _)| *name == "remote-control" && *inline != Some("false"))
 }
 
 fn presence_dir() -> PathBuf {

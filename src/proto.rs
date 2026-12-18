@@ -312,32 +312,30 @@ impl ResumeState {
         &self.token
     }
 
-    /// Apply the body of one sequence (what follows `7577;`). `owner_ok`
-    /// says whether a pid may own a record here (the agent itself).
     /// Whether a body carries a valid mac for this terminal's token: checked
     /// before anything else, and before a report is kept to apply.
     pub fn verified(&self, body: &[u8]) -> bool {
-        if body.len() > MAX_RESUME {
-            return false;
-        }
-        let Ok(body) = std::str::from_utf8(body) else { return false };
-        let Some((signed, mac)) = body.rsplit_once(":mac=") else { return false };
-        if mac.len() != 64 || !mac.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return false;
-        }
-        let want = Sha256::digest(format!("{signed}:{}", self.token).as_bytes());
-        let want: String = want.iter().map(|b| format!("{b:02x}")).collect();
-        // Compared in full, without an early exit.
-        want.bytes().zip(mac.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        self.signed_part(body).is_some()
     }
 
-    pub fn apply(&mut self, body: &[u8], now: i64, owner_ok: impl Fn(u32) -> bool) -> ResumeEvent {
-        if !self.verified(body) {
-            return ResumeEvent::Ignored;
+    /// The body without its mac, if the mac is valid for this token.
+    fn signed_part<'a>(&self, body: &'a [u8]) -> Option<&'a str> {
+        if body.len() > MAX_RESUME {
+            return None;
         }
-        let Some((signed, _)) = std::str::from_utf8(body).ok().and_then(|b| b.rsplit_once(":mac=")) else {
-            return ResumeEvent::Ignored;
-        };
+        let (signed, mac) = std::str::from_utf8(body).ok()?.rsplit_once(":mac=")?;
+        if mac.len() != 64 || !mac.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        let want = hex_mac(signed, &self.token);
+        // Compared in full, without an early exit.
+        (want.bytes().zip(mac.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0).then_some(signed)
+    }
+
+    /// Apply the body of one sequence (what follows `7577;`). `owner_ok`
+    /// says whether a pid may own a record here (the agent itself).
+    pub fn apply(&mut self, body: &[u8], now: i64, owner_ok: impl Fn(u32) -> bool) -> ResumeEvent {
+        let Some(signed) = self.signed_part(body) else { return ResumeEvent::Ignored };
         let mut pairs: HashMap<&str, &str> = HashMap::new();
         let mut malformed = false;
         for pair in signed.split(':') {
@@ -402,9 +400,7 @@ impl ResumeState {
                 let Some(argv) = argv.split(',').map(decode_text).collect::<Option<Vec<String>>>() else {
                     return reject(self, "bad argv");
                 };
-                let first = argv.first().map(String::as_str).unwrap_or("");
-                let bare = !first.is_empty() && !first.contains('/') && !first.starts_with('-');
-                if !(bare || first.starts_with('/')) || argv.len() > MAX_ARGV {
+                if !program_ok(&argv) || argv.len() > MAX_ARGV {
                     return reject(self, "bad program");
                 }
                 self.record = Some(Resume { argv, cwd, pid });
@@ -419,19 +415,26 @@ impl ResumeState {
 /// absolute path first, an absolute directory, within the argument limit.
 pub fn reportable(r: &Resume) -> bool {
     let text = |s: &str| !s.chars().any(char::is_control);
-    let first = r.argv.first().map(String::as_str).unwrap_or("");
-    let bare = !first.is_empty() && !first.contains('/') && !first.starts_with('-');
-    (bare || first.starts_with('/'))
+    program_ok(&r.argv)
         && r.argv.len() <= MAX_ARGV
         && r.argv.iter().all(|a| text(a))
         && r.cwd.as_ref().is_none_or(|c| c.is_absolute() && text(&c.to_string_lossy()))
 }
 
+/// A command's program: a bare name or an absolute path.
+fn program_ok(argv: &[String]) -> bool {
+    let first = argv.first().map(String::as_str).unwrap_or("");
+    let bare = !first.is_empty() && !first.contains('/') && !first.starts_with('-');
+    bare || first.starts_with('/')
+}
+
+fn hex_mac(body: &str, token: &str) -> String {
+    Sha256::digest(format!("{body}:{token}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Sign a report body with a token, as a program does (the fake agent, tests).
 pub fn sign(body: &str, token: &str) -> String {
-    let mac = Sha256::digest(format!("{body}:{token}").as_bytes());
-    let mac: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
+    format!("\x1b]7577;{body}:mac={}\x1b\\", hex_mac(body, token))
 }
 
 pub fn b64(s: &str) -> String {

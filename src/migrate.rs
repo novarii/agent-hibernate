@@ -310,15 +310,11 @@ fn shim() -> Result<PathBuf> {
 }
 
 fn relaunch_command(p: &Plan, shim: &std::path::Path) -> String {
-    let flags: Vec<String> = for_resume(p.argv.get(1..).unwrap_or(&[]), p.mode.as_deref(), &[]).iter().map(|f| shell_quote(f)).collect();
-    let mut cmd = format!("cd {} && {}", shell_quote(&p.cwd), shell_quote(&shim.to_string_lossy()));
-    for f in flags {
-        cmd.push(' ');
-        cmd.push_str(&f);
-    }
-    cmd.push_str(" --resume ");
-    cmd.push_str(&shell_quote(&p.session_id));
-    cmd
+    let mut words = vec![shim.to_string_lossy().into_owned()];
+    words.extend(for_resume(p.argv.get(1..).unwrap_or(&[]), p.mode.as_deref(), &[]));
+    words.extend(["--resume".into(), p.session_id.clone()]);
+    let words: Vec<String> = words.iter().map(|w| shell_quote(w)).collect();
+    format!("cd {} && {}", shell_quote(&p.cwd), words.join(" "))
 }
 
 fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
