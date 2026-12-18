@@ -20,15 +20,14 @@ pub const OSC_ENV: &str = "AGY_CLI_OSC7501";
 
 /// `agy <command>` subcommands, which never start an interactive session.
 const SUBCOMMANDS: &[&str] = &[
-    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout", "mcp",
-    "mic-serve", "models", "plugin", "plugins", "remote-control", "server", "update", "usage",
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
+    "remote-control", "server", "update", "usage",
 ];
 /// Flags that take a value (`-flag value` or `-flag=value`; Go's flag package
 /// accepts one or two dashes).
 const VALUE_FLAGS: &[&str] = &[
-    "add-dir", "agent", "conversation", "r", "resume", "effort", "mode", "model", "project", "settings", "log-file",
-    "print", "p", "prompt", "prompt-interactive", "i", "output-format", "print-timeout", "json-schema", "input-format",
-    "hub-port",
+    "add-dir", "agent", "conversation", "r", "resume", "effort", "mode", "model", "project", "settings", "log-file", "print", "p", "prompt",
+    "prompt-interactive", "i", "output-format", "print-timeout", "json-schema", "input-format", "hub-port",
 ];
 /// Flags that pick the conversation or send a first prompt; waking passes
 /// `--conversation=<id>` instead.
@@ -116,10 +115,7 @@ fn lock_id(path: &str) -> Option<String> {
 /// Conversations agy holds open (normally one).
 pub fn open_conversations(pid: u32) -> Vec<String> {
     let mut ids: Vec<String> = if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-        fds.flatten()
-            .filter_map(|e| std::fs::read_link(e.path()).ok())
-            .filter_map(|p| lock_id(&p.to_string_lossy()))
-            .collect()
+        fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter_map(|p| lock_id(&p.to_string_lossy())).collect()
     } else {
         let Ok(o) = Command::new("lsof").args(["-n", "-P", "-Fn", "-p", &pid.to_string()]).stderr(Stdio::null()).output() else {
             return vec![];
@@ -215,9 +211,7 @@ pub fn mode(screen: &vt100::Screen) -> Option<String> {
     if !line.contains(" · ") {
         return None;
     }
-    let found = line.split_whitespace().collect::<Vec<_>>().windows(2).find_map(|w| {
-        (w[1] == "·" && MODES.contains(&w[0])).then(|| w[0].to_string())
-    });
+    let found = line.split_whitespace().collect::<Vec<_>>().windows(2).find_map(|w| (w[1] == "·" && MODES.contains(&w[0])).then(|| w[0].to_string()));
     Some(found.unwrap_or_else(|| "default".into()))
 }
 
@@ -324,7 +318,10 @@ mod tests {
     fn finds_the_prompt_above_the_task_tray() {
         let mut p = parser(10, 50);
         let rule = "─".repeat(50);
-        p.process(format!("  started\r\n{rule}\r\n> draft\r\n{rule}\r\n  ● [14:04:01] sleep 40 running\r\n{rule}\r\n? for shortcuts   accept-edits · Gemini · high").as_bytes());
+        p.process(
+            format!("  started\r\n{rule}\r\n> draft\r\n{rule}\r\n  ● [14:04:01] sleep 40 running\r\n{rule}\r\n? for shortcuts   accept-edits · Gemini · high")
+                .as_bytes(),
+        );
         assert_eq!(prompt(p.screen()), Some(Prompt::Draft("draft".into())));
         assert_eq!(mode(p.screen()).as_deref(), Some("accept-edits"));
     }

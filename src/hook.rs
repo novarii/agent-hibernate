@@ -14,7 +14,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::args::shell_quote;
-use crate::state::{now, write_atomic, HookState};
+use crate::state::{HookState, now, write_atomic};
 
 /// Tools whose PostToolUse results we track.
 pub const TIMER_TOOLS: &str = "ScheduleWakeup|CronCreate|CronDelete";
@@ -30,7 +30,8 @@ pub fn settings_json(exe: &str, state_path: &Path) -> String {
         "SessionStart": hook, "UserPromptSubmit": hook, "PostToolUse": tools,
         "PreCompact": hook, "PostCompact": hook,
         "DirectoryAdded": hook,
-    } }).to_string()
+    } })
+    .to_string()
 }
 
 pub fn run(state_path: &Path) -> anyhow::Result<()> {
@@ -81,17 +82,10 @@ pub(crate) fn apply(state: &mut HookState, event: &Value, now: f64) {
             let response = &event["tool_response"];
             match event["tool_name"].as_str().unwrap_or("") {
                 "ScheduleWakeup" => {
-                    state.wake_until = if input["stop"].as_bool() == Some(true) {
-                        0.0
-                    } else {
-                        now + input["delaySeconds"].as_f64().unwrap_or(3600.0) + 300.0
-                    };
+                    state.wake_until = if input["stop"].as_bool() == Some(true) { 0.0 } else { now + input["delaySeconds"].as_f64().unwrap_or(3600.0) + 300.0 };
                 }
                 "CronCreate" => {
-                    let id = response["id"]
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("unknown-{}", now as u64));
+                    let id = response["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("unknown-{}", now as u64));
                     // Recurring jobs hold the session until CronDelete or
                     // their expiry; one-shot jobs delete themselves on firing.
                     let until = if input["recurring"].as_bool().unwrap_or(true) {
@@ -121,31 +115,51 @@ mod tests {
     #[test]
     fn tracks_cron_lifecycle() {
         let mut s = HookState::default();
-        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "CronCreate",
+        apply(
+            &mut s,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "CronCreate",
             "tool_input": {"cron": "17 * * * *", "prompt": "x", "recurring": true},
-            "tool_response": {"id": "0cbf77f2", "nextFireAt": 1.0}}), 1000.0);
+            "tool_response": {"id": "0cbf77f2", "nextFireAt": 1.0}}),
+            1000.0,
+        );
         assert!(s.crons.contains_key("0cbf77f2"));
-        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "CronDelete",
-            "tool_input": {"id": "0cbf77f2"}}), 1001.0);
+        apply(
+            &mut s,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "CronDelete",
+            "tool_input": {"id": "0cbf77f2"}}),
+            1001.0,
+        );
         assert!(s.crons.is_empty());
     }
 
     #[test]
     fn one_shot_cron_expires_after_firing() {
         let mut s = HookState::default();
-        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "CronCreate",
-            "tool_input": {"recurring": false}, "tool_response": {"id": "a", "nextFireAt": 2_000_000.0}}), 1000.0);
+        apply(
+            &mut s,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "CronCreate",
+            "tool_input": {"recurring": false}, "tool_response": {"id": "a", "nextFireAt": 2_000_000.0}}),
+            1000.0,
+        );
         assert_eq!(s.crons["a"], 2000.0 + 600.0);
     }
 
     #[test]
     fn loop_wakeup_and_stop() {
         let mut s = HookState::default();
-        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup",
-            "tool_input": {"delaySeconds": 1200}}), 1000.0);
+        apply(
+            &mut s,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup",
+            "tool_input": {"delaySeconds": 1200}}),
+            1000.0,
+        );
         assert_eq!(s.wake_until, 2500.0);
-        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup",
-            "tool_input": {"stop": true}}), 1100.0);
+        apply(
+            &mut s,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup",
+            "tool_input": {"stop": true}}),
+            1100.0,
+        );
         assert_eq!(s.wake_until, 0.0);
     }
 

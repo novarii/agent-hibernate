@@ -24,19 +24,17 @@ pub const EXPECT_ENV: &str = "AGENT_HIBERNATE_PI_SESSION";
 const SUBCOMMANDS: &[&str] = &["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"];
 /// Options that always take the next argument (`i + 1 < args.length` in pi's parser).
 const VALUE_FLAGS: &[&str] = &[
-    "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--name", "-n",
-    "--session", "--session-id", "--fork", "--session-dir", "--models", "--tools", "-t",
-    "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill",
-    "--prompt-template", "--theme", "--agent-dir",
+    "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--name", "-n", "--session", "--session-id", "--fork", "--session-dir",
+    "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill", "--prompt-template", "--theme",
+    "--agent-dir",
 ];
 /// Options that take the next argument unless it looks like an option.
 const OPTIONAL_VALUE_FLAGS: &[&str] = &["--mode", "--use-theme", "--tui-mode", "--list-models", "--print", "-p"];
 /// pi's own options that take no value. Any other `--x` is an extension
 /// flag, which pi gives the next argument as a value.
 const BOOL_FLAGS: &[&str] = &[
-    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne", "--no-mcp",
-    "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
-    "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline", "--help", "-h", "--version", "-v",
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates",
+    "-np", "--no-themes", "--no-context-files", "-nc", "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline", "--help", "-h", "--version", "-v",
     "--continue", "-c", "--resume", "-r",
 ];
 /// Options that pick or create the session; waking passes `--session <file>`.
@@ -265,10 +263,7 @@ mod tests {
 
     #[test]
     fn resume_drops_pickers_prompt_and_restored_model() {
-        assert_eq!(
-            resume_args(&v(&["--model", "sonnet", "--thinking", "high", "-c", "--session-dir", "/s", "fix it", "@a.md"])),
-            v(&["--session-dir", "/s"])
-        );
+        assert_eq!(resume_args(&v(&["--model", "sonnet", "--thinking", "high", "-c", "--session-dir", "/s", "fix it", "@a.md"])), v(&["--session-dir", "/s"]));
         assert_eq!(
             resume_args(&v(&["--session", "abc", "-e", "./x.ts", "--tools", "read,bash", "-n", "My work"])),
             v(&["-e", "./x.ts", "--tools", "read,bash"])
@@ -278,10 +273,7 @@ mod tests {
 
     #[test]
     fn resume_keeps_model_needed_by_api_key() {
-        assert_eq!(
-            resume_args(&v(&["--api-key", "k", "--model", "openai/gpt-4o", "hi"])),
-            v(&["--api-key", "k", "--model", "openai/gpt-4o"])
-        );
+        assert_eq!(resume_args(&v(&["--api-key", "k", "--model", "openai/gpt-4o", "hi"])), v(&["--api-key", "k", "--model", "openai/gpt-4o"]));
     }
 
     #[test]

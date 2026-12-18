@@ -59,7 +59,13 @@ fn status_table() -> String {
         let wrapper = rss_kb(s.pid);
         let child = s.child_pid.map(rss_kb).unwrap_or(0);
         used += wrapper + child;
-        let state = if s.asleep { "asleep" } else if s.held_by.is_some() { "held" } else { "awake" };
+        let state = if s.asleep {
+            "asleep"
+        } else if s.held_by.is_some() {
+            "held"
+        } else {
+            "awake"
+        };
         if s.asleep {
             asleep += 1;
             freed += s.freed_kb;
@@ -77,13 +83,7 @@ fn status_table() -> String {
             title
         );
     }
-    let _ = writeln!(
-        out,
-        "\n{} sessions, {asleep} asleep · using {} · freed {}",
-        sessions.len(),
-        mb(used),
-        mb(freed)
-    );
+    let _ = writeln!(out, "\n{} sessions, {asleep} asleep · using {} · freed {}", sessions.len(), mb(used), mb(freed));
     out
 }
 
@@ -150,19 +150,13 @@ fn targets(sel: &[String]) -> Result<Vec<Status>> {
     }
     // `--current` is the herdr pane this runs in (or the focused one, for plugin actions).
     let current = std::env::var("HERDR_PANE_ID").ok();
-    let sel: Vec<String> = sel
-        .iter()
-        .map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() })
-        .collect();
+    let sel: Vec<String> = sel.iter().map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() }).collect();
     let mut picked: Vec<Status> = vec![];
     for q in sel.iter().filter(|q| !q.is_empty()) {
         // An exact PID or pane first; a session id prefix only if it names one session.
         let exact: Vec<&Status> = all.iter().filter(|s| *q == s.pid.to_string() || s.herdr_pane.as_deref() == Some(q.as_str())).collect();
-        let found = if exact.is_empty() {
-            all.iter().filter(|s| s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str()))).collect()
-        } else {
-            exact
-        };
+        let found =
+            if exact.is_empty() { all.iter().filter(|s| s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str()))).collect() } else { exact };
         if found.len() > 1 && found.iter().all(|s| s.herdr_pane.as_deref() != Some(q.as_str())) {
             bail!("{q} matches {} sessions; use more of the id, or the PID", found.len());
         }
@@ -250,15 +244,10 @@ fn ours_or_missing(path: &std::path::Path) -> bool {
 /// A binary that prints "agent-hibernate <v>" or "claude-hibernate <v>" for --version.
 fn answers_as_us(path: &std::path::Path) -> bool {
     let Ok(real) = path.canonicalize() else { return true }; // dangling: an old install removed
-    std::process::Command::new(&real)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            let v = String::from_utf8_lossy(&o.stdout);
-            v.starts_with("agent-hibernate ") || v.starts_with("claude-hibernate ")
-        })
+    std::process::Command::new(&real).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().is_ok_and(|o| {
+        let v = String::from_utf8_lossy(&o.stdout);
+        v.starts_with("agent-hibernate ") || v.starts_with("claude-hibernate ")
+    })
 }
 
 /// Point `link` at `exe` in one step (a new link renamed over the old).

@@ -173,10 +173,7 @@ fn pending_timers(path: &PathBuf) -> Vec<String> {
                     };
                     // The transcript keeps the result as text; the job id is its first 8-hex word.
                     let text = c["content"].to_string();
-                    let id = text
-                        .split(|ch: char| !ch.is_ascii_hexdigit())
-                        .find(|w| w.len() == 8)
-                        .map(str::to_string);
+                    let id = text.split(|ch: char| !ch.is_ascii_hexdigit()).find(|w| w.len() == 8).map(str::to_string);
                     let response = match id {
                         Some(id) => serde_json::json!({ "id": id }),
                         None => Value::Null,
@@ -283,12 +280,17 @@ fn check(agent: &Value, later: bool) -> Verdict {
         return Verdict::Skip("Remote Control is on".into());
     }
     let argv = proc_["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let cwd = proc_["cwd"].as_str().map(str::to_string)
-        .or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned()));
+    let cwd =
+        proc_["cwd"].as_str().map(str::to_string).or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned()));
     let Some(cwd) = cwd else { return Verdict::Skip("working directory unknown".into()) };
     let mode = crate::state::last_permission_mode(&path, &session_id);
     Verdict::Move(Plan {
-        pane, session_id, pid, argv, cwd, mode,
+        pane,
+        session_id,
+        pid,
+        argv,
+        cwd,
+        mode,
         name: agent["name"].as_str().map(str::to_string),
         title: agent["terminal_title_stripped"].as_str().unwrap_or("").to_string(),
     })
@@ -356,8 +358,7 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
         Verdict::Skip(why) => bail!("not moved: {why}"),
         Verdict::Quiet => bail!("claude is gone from the pane"),
     };
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM)
-        .context("stopping claude")?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM).context("stopping claude")?;
     if !wait_until(Duration::from_secs(20), || !alive(p.pid)) {
         bail!("claude did not exit on SIGTERM; left it running");
     }
@@ -411,11 +412,7 @@ const LATER_SETTLE: Duration = Duration::from_secs(4);
 /// its own session so it outlives that pane's claude.
 fn move_later(pane: &str, session_id: &str) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["__migrate-later", pane, session_id])
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(["__migrate-later", pane, session_id]).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe {
         cmd.pre_exec(|| {
             nix::unistd::setsid()?;
@@ -574,15 +571,21 @@ mod tests {
     #[test]
     fn relaunch_keeps_flags_and_quotes_cwd() {
         let p = Plan {
-            pane: "w1:p1".into(), session_id: "abc".into(), pid: 1, name: None, title: String::new(),
+            pane: "w1:p1".into(),
+            session_id: "abc".into(),
+            pid: 1,
+            name: None,
+            title: String::new(),
             argv: vec!["claude".into(), "--model".into(), "opus".into(), "--resume".into(), "old".into()],
-            cwd: "/tmp/my dir".into(), mode: Some("plan".into()),
+            cwd: "/tmp/my dir".into(),
+            mode: Some("plan".into()),
         };
         let shim = std::path::Path::new("/home/me/.local/share/agent-hibernate/bin/claude");
-        assert_eq!(relaunch_command(&p, shim),
-            "cd '/tmp/my dir' && /home/me/.local/share/agent-hibernate/bin/claude --model opus --permission-mode plan --resume abc");
+        assert_eq!(
+            relaunch_command(&p, shim),
+            "cd '/tmp/my dir' && /home/me/.local/share/agent-hibernate/bin/claude --model opus --permission-mode plan --resume abc"
+        );
     }
-
 
     #[test]
     fn options() {

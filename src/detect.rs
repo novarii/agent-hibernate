@@ -193,11 +193,8 @@ pub fn refresh_in_background() {
         return;
     }
     let path = cache_path();
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < REFRESH_EVERY);
+    let fresh =
+        std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age < REFRESH_EVERY);
     if fresh {
         return;
     }
@@ -241,9 +238,7 @@ fn region<'a>(content: &'a str, osc_title: &'a str, spec: &str) -> &'a str {
         "after_last_horizontal_rule" => return after_last_horizontal_rule(content),
         _ => {}
     }
-    let count = |name: &str| {
-        spec.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')?.parse::<usize>().ok()
-    };
+    let count = |name: &str| spec.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')?.parse::<usize>().ok();
     if let Some(n) = count("bottom_lines") {
         let lines: Vec<&str> = content.lines().collect();
         return from_line(content, &lines, lines.len().saturating_sub(n));

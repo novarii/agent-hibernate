@@ -180,7 +180,13 @@ fn strip_status_query(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         let query_len = data[i..].strip_prefix(HEAD).and_then(|rest| {
             let body = rest.iter().position(|b| *b == 0x07 || *b == 0x1b)?;
             if rest[..body].iter().filter(|b| **b != b' ').eq(b"?".iter()) {
-                let end = if rest[body] == 0x07 { body + 1 } else if rest.get(body + 1) == Some(&b'\\') { body + 2 } else { return None };
+                let end = if rest[body] == 0x07 {
+                    body + 1
+                } else if rest.get(body + 1) == Some(&b'\\') {
+                    body + 2
+                } else {
+                    return None;
+                };
                 Some(HEAD.len() + end)
             } else {
                 None
@@ -540,7 +546,12 @@ struct Waking {
 
 enum Phase {
     Awake(Child),
-    Stopping { child: Child, since: Instant, keys: Vec<u8>, wake: bool },
+    Stopping {
+        child: Child,
+        since: Instant,
+        keys: Vec<u8>,
+        wake: bool,
+    },
     Asleep(Asleep),
     Waking(Waking),
     /// Before the first start, and in passing.
@@ -1145,10 +1156,13 @@ impl Session {
             let agent = child.agent_pid().map(|p| p.as_raw() as u32);
             for body in reports {
                 let event = child.parser.callbacks_mut().resume.apply(&body, now() as i64, |p| Some(p) == agent);
-                log(&format!("resume report: {}", match &event {
-                    proto::ResumeEvent::Rejected(why) => format!("rejected ({why})"),
-                    e => format!("{e:?}").to_lowercase(),
-                }));
+                log(&format!(
+                    "resume report: {}",
+                    match &event {
+                        proto::ResumeEvent::Rejected(why) => format!("rejected ({why})"),
+                        e => format!("{e:?}").to_lowercase(),
+                    }
+                ));
             }
             // Only the running agent's word counts, and only while awake: a
             // resuming agent's is taken once it is ready (finish_waking).
@@ -1554,7 +1568,10 @@ impl Session {
         // The per-agent check reads files or lists processes: not every poll.
         let checked = w.checked_at.is_some_and(|t| t.elapsed() < Duration::from_millis(200));
         let ready = quiet && status.resting() && !blocked && !checked && self.at_resumed_prompt(w);
-        if quiet && status.resting() && !blocked && !checked
+        if quiet
+            && status.resting()
+            && !blocked
+            && !checked
             && let Phase::Waking(w) = &mut self.phase
         {
             w.checked_at = Some(Instant::now());
@@ -1606,8 +1623,7 @@ impl Session {
         // is not where the keys were typed for: show it, and don't wait the
         // whole timeout. Until then an exit is still a failed wake, which
         // keeps the keys and the command they were for.
-        let elsewhere = self.kind == Agent::Other
-            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
+        let elsewhere = self.kind == Agent::Other && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
         if elsewhere && let Phase::Waking(w) = &mut self.phase {
             w.deadline = w.deadline.min(Instant::now() + scaled(3000));
             self.reveal();
@@ -2394,8 +2410,7 @@ impl Session {
 /// Claude's own prompt is what is on screen: its box with the `❯` input
 /// line, and not the agents panel, which draws a similar box.
 fn at_prompt(screen: &str) -> bool {
-    !agents_panel_open(screen)
-        && detect::prompt_box_body(screen).is_some_and(|b| b.lines().next().is_some_and(|l| l.trim_start().starts_with('❯')))
+    !agents_panel_open(screen) && detect::prompt_box_body(screen).is_some_and(|b| b.lines().next().is_some_and(|l| l.trim_start().starts_with('❯')))
 }
 
 /// Claude's agents panel, open for a new task: typing there and pressing

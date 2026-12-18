@@ -7,10 +7,10 @@
 
 mod agy;
 mod args;
-mod detect;
-mod draft;
 mod cli;
 mod compact;
+mod detect;
+mod draft;
 mod herdr;
 mod hook;
 mod leader;

@@ -236,9 +236,7 @@ impl Statuses {
         let Some(root) = self.root() else {
             return Some(format!("{name} has not reported its state yet"));
         };
-        let (id, r) = std::iter::once(("", root))
-            .chain(self.records.iter().map(|(k, (v, _))| (k.as_str(), v)))
-            .find(|(_, r)| !r.state.resting())?;
+        let (id, r) = std::iter::once(("", root)).chain(self.records.iter().map(|(k, (v, _))| (k.as_str(), v))).find(|(_, r)| !r.state.resting())?;
         let what = if id.is_empty() { name.to_string() } else { format!("{name} ({id})") };
         Some(match (r.state, r.kind.as_str()) {
             (State::Blocked, "") => format!("{what} waiting on you"),
@@ -282,9 +280,8 @@ static OUTER_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::n
 /// Take the token of the terminal we run in out of the environment, before
 /// any thread or child starts: nothing we start may report to it but us.
 pub fn take_outer_token() {
-    let token = std::env::var(TOKEN_ENV)
-        .ok()
-        .filter(|t| (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    let token =
+        std::env::var(TOKEN_ENV).ok().filter(|t| (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     // SAFETY: called first thing in main, while single-threaded.
     unsafe { std::env::remove_var(TOKEN_ENV) };
     let _ = OUTER_TOKEN.set(token);
@@ -495,9 +492,20 @@ mod tests {
         let mut s = Statuses::default();
         st(&mut s, "state=idle");
         let long_title = format!("state=idle:title={}", b64(&"x".repeat(200)));
-        for bad in ["state=sleeping", "kind=permission", "state=working:id=a//b", "state=working:msg=a", "state=working:msg=Cg==",
-            "state=idle:id=", "state=clear:id=", "state=idle:id=bad!", "state=failed", "state=working:msg=YQ=",
-            long_title.as_str(), "state=idle:averyveryverylongkey=1"] {
+        for bad in [
+            "state=sleeping",
+            "kind=permission",
+            "state=working:id=a//b",
+            "state=working:msg=a",
+            "state=working:msg=Cg==",
+            "state=idle:id=",
+            "state=clear:id=",
+            "state=idle:id=bad!",
+            "state=failed",
+            "state=working:msg=YQ=",
+            long_title.as_str(),
+            "state=idle:averyveryverylongkey=1",
+        ] {
             assert_eq!(st(&mut s, bad), StatusEvent::Ignored, "{bad}");
         }
         assert!(s.resting());

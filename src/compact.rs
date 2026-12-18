@@ -124,13 +124,7 @@ pub fn start(real: &Path, flags: &[String], session_id: &str, cwd: &Path) -> Opt
     let lock = File::create(runtime_dir().join("compact.lock")).ok()?;
     lock.try_lock().ok()?;
     let mut cmd = Command::new(real);
-    cmd.arg("-p")
-        .args(flags)
-        .args(["--resume", session_id, "/compact"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("-p").args(flags).args(["--resume", session_id, "/compact"]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Not the pane's agent: keep herdr's hooks and our own away from it.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("HERDR_") {

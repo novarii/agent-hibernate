@@ -14,10 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 fn home() -> PathBuf {
@@ -30,9 +27,7 @@ pub const LEGACY_NAME: &str = "claude-hibernate";
 
 /// `AGENT_HIBERNATE_<suffix>`, falling back to the pre-rename `CLAUDE_HIBERNATE_<suffix>`.
 pub fn env(suffix: &str) -> Option<String> {
-    std::env::var(format!("AGENT_HIBERNATE_{suffix}"))
-        .or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}")))
-        .ok()
+    std::env::var(format!("AGENT_HIBERNATE_{suffix}")).or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}"))).ok()
 }
 
 fn runtime_dir_named(name: &str) -> PathBuf {
@@ -97,11 +92,7 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 fn config_dir(name: &str) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home().join(".config"))
-        .join(name)
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join(name)
 }
 
 pub fn config_path() -> PathBuf {
@@ -155,7 +146,16 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { idle_minutes: 30.0, enabled: true, exclude_dirs: vec![], real_claude: None, real_pi: None, real_agy: None, compact_while_asleep: true, sleep_with_draft: true }
+        Self {
+            idle_minutes: 30.0,
+            enabled: true,
+            exclude_dirs: vec![],
+            real_claude: None,
+            real_pi: None,
+            real_agy: None,
+            compact_while_asleep: true,
+            sleep_with_draft: true,
+        }
     }
 }
 
@@ -226,8 +226,7 @@ impl HookState {
     /// redrawing it. Seconds after PostCompact that still count.
     pub fn compacting(&self, now: f64) -> bool {
         const SETTLE_SECS: f64 = 10.0;
-        self.compact_started > 0.0
-            && (self.compact_ended < self.compact_started || now - self.compact_ended < SETTLE_SECS)
+        self.compact_started > 0.0 && (self.compact_ended < self.compact_started || now - self.compact_ended < SETTLE_SECS)
     }
 
     pub fn pending_timers(&self) -> Vec<String> {
@@ -290,8 +289,7 @@ impl Status {
             use std::os::unix::fs::MetadataExt;
             fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & mask == 0)
         };
-        let legacy_ok = private(&legacy, 0o002)
-            && (private(&legacy, 0o022) || legacy.parent().is_some_and(|p| private(p, 0o077)));
+        let legacy_ok = private(&legacy, 0o002) && (private(&legacy, 0o022) || legacy.parent().is_some_and(|p| private(p, 0o077)));
         let dirs: Vec<PathBuf> = std::iter::once(runtime_dir()).chain(legacy_ok.then_some(legacy)).collect();
         let mut out: Vec<Status> = dirs
             .iter()
@@ -388,9 +386,7 @@ fn exe_is_ours(pid: u32) -> bool {
 
 /// Where Claude Code keeps a session's conversation, if it has saved one.
 pub fn transcript_path(session_id: &str) -> Option<PathBuf> {
-    fs::read_dir(claude_dir().join("projects")).ok()?.flatten()
-        .map(|d| d.path().join(format!("{session_id}.jsonl")))
-        .find(|p| p.exists())
+    fs::read_dir(claude_dir().join("projects")).ok()?.flatten().map(|d| d.path().join(format!("{session_id}.jsonl"))).find(|p| p.exists())
 }
 
 /// Claude Code's config directory.
@@ -430,13 +426,10 @@ pub fn claude_registry(pid: u32) -> Option<serde_json::Value> {
 /// A live claude process other than `except` has this session open.
 pub fn session_open_elsewhere(session_id: &str, except: Option<u32>) -> bool {
     let Ok(entries) = fs::read_dir(claude_dir().join("sessions")) else { return false };
-    entries.flatten().filter_map(|e| fs::read_to_string(e.path()).ok())
-        .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .any(|v| {
-            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-            v["sessionId"] == session_id && pid > 0 && Some(pid) != except
-                && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
-        })
+    entries.flatten().filter_map(|e| fs::read_to_string(e.path()).ok()).filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).any(|v| {
+        let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+        v["sessionId"] == session_id && pid > 0 && Some(pid) != except && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+    })
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> bool {

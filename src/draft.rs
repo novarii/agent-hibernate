@@ -114,11 +114,7 @@ pub fn preview(text: &str, cols: usize, max: usize) -> Vec<String> {
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     let text = text.replace("\r\n", "\n");
     let clean: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
-    if bracketed {
-        format!("\x1b[200~{}\x1b[201~", clean.replace('\n', "\r")).into_bytes()
-    } else {
-        clean.replace('\n', " ").into_bytes()
-    }
+    if bracketed { format!("\x1b[200~{}\x1b[201~", clean.replace('\n', "\r")).into_bytes() } else { clean.replace('\n', " ").into_bytes() }
 }
 
 #[cfg(test)]

@@ -109,7 +109,13 @@ mod tests {
     fn until_found_retries() {
         let start = Instant::now();
         let mut n = 0;
-        assert_eq!(until_found(|| { n += 1; (n == 3).then_some(n) }), Some(3));
+        assert_eq!(
+            until_found(|| {
+                n += 1;
+                (n == 3).then_some(n)
+            }),
+            Some(3)
+        );
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
