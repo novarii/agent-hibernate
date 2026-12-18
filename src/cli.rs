@@ -1,7 +1,7 @@
 //! `agent-hibernate status | sleep | wake | install | uninstall | config`.
 
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
@@ -220,7 +220,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
 }
 
 /// A shim we may replace: missing, or a symlink to this program (either name).
-fn ours_or_missing(path: &std::path::Path) -> bool {
+fn ours_or_missing(path: &Path) -> bool {
     let Ok(m) = path.symlink_metadata() else { return true };
     if !m.file_type().is_symlink() {
         return false;
@@ -233,7 +233,7 @@ fn ours_or_missing(path: &std::path::Path) -> bool {
 }
 
 /// A binary that prints "agent-hibernate <v>" or "claude-hibernate <v>" for --version.
-fn answers_as_us(path: &std::path::Path) -> bool {
+fn answers_as_us(path: &Path) -> bool {
     let Ok(real) = path.canonicalize() else { return true }; // dangling: an old install removed
     std::process::Command::new(&real).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().is_ok_and(|o| {
         let v = String::from_utf8_lossy(&o.stdout);
@@ -242,7 +242,7 @@ fn answers_as_us(path: &std::path::Path) -> bool {
 }
 
 /// Point `link` at `exe` in one step (a new link renamed over the old).
-fn replace_link(exe: &std::path::Path, link: &std::path::Path) -> Result<()> {
+fn replace_link(exe: &Path, link: &Path) -> Result<()> {
     let tmp = link.with_extension(format!("new{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     symlink(exe, &tmp)?;
@@ -250,7 +250,7 @@ fn replace_link(exe: &std::path::Path, link: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn place_shim(exe: &std::path::Path, shim: &std::path::Path) -> Result<()> {
+fn place_shim(exe: &Path, shim: &Path) -> Result<()> {
     if !ours_or_missing(shim) {
         bail!("{} exists and is not an agent-hibernate shim; move it away first", shim.display());
     }
