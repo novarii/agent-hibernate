@@ -1,7 +1,24 @@
+<div align="center">
+
 # agent-hibernate
+
+### Your idle coding agents are eating your RAM. This puts them to sleep.
 
 [![ci](https://github.com/novarii/agent-hibernate/actions/workflows/ci.yml/badge.svg)](https://github.com/novarii/agent-hibernate/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Linux | macOS](https://img.shields.io/badge/Linux%20%7C%20macOS-555)
+
+**~300 MB → 2 MB per idle session** · **wakes on your next keystroke** · **nothing you typed is lost**
+
+[Install](#install) · [When a session sleeps](#when-a-session-sleeps) · [Commands](#commands) · [How it works](#how-it-works) · [Limitations](#limitations)
+
+<a href="assets/demo.mp4"><img src="assets/demo.gif" alt="50 idle Claude Code sessions drop from 15 GB of RAM to 100 MB as they hibernate" width="760"></a>
+
+<sub>Click for the full video with sound.</sub>
+
+</div>
+
+---
 
 An idle Claude Code session holds about 300 MB of RAM. So does one you left
 open a week ago. agent-hibernate stops idle sessions and resumes them the
