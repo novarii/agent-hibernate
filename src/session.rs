@@ -59,18 +59,25 @@ fn scaled(ms: u64) -> Duration {
     Duration::from_secs_f64(ms as f64 / 1000.0 * scale())
 }
 
-/// Ticks, and the waits below in ms of real time, all run on the scaled clock.
-const TICK_MS: u64 = 1000;
+fn tick() -> Duration {
+    scaled(1000)
+}
 /// How often to check a resuming agent while it starts.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// Output must be quiet this long before a resumed agent counts as ready.
 const READY_QUIET: Duration = Duration::from_millis(150);
 /// Show the agent even though it isn't ready yet, in case it waits on
 /// something it doesn't report.
-const REVEAL_AFTER_MS: u64 = 8000;
+fn reveal_after() -> Duration {
+    scaled(8000)
+}
 /// Stop holding keys for a resumed agent that isn't ready by then.
-const READY_TIMEOUT_MS: u64 = 30_000;
-const KILL_GRACE_MS: u64 = 15_000;
+fn ready_timeout() -> Duration {
+    scaled(30_000)
+}
+fn kill_grace() -> Duration {
+    scaled(15_000)
+}
 /// Keys typed this recently always keep a session awake: the agent's own
 /// report may not have caught up with them.
 fn recent_input_secs() -> f64 {
@@ -85,7 +92,9 @@ const SIDECAR_FRESH: f64 = 30.0;
 /// Stop reading the terminal while this much waits for the agent.
 const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
-const DRAFT_WAIT_MS: u64 = 8000;
+fn draft_wait() -> Duration {
+    scaled(8000)
+}
 /// Turn off the terminal modes an agent may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
@@ -868,7 +877,7 @@ impl Session {
             if matches!(self.phase, Phase::Waking(_)) {
                 self.check_ready();
             }
-            if last_tick.elapsed() >= scaled(TICK_MS) {
+            if last_tick.elapsed() >= tick() {
                 last_tick = Instant::now();
                 self.tick();
             }
@@ -1138,16 +1147,17 @@ impl Session {
                 // rejects, a conversation it can't open, a crash). Stay asleep
                 // with what was typed, show why, and let a key try again.
                 log(&format!("resume exited with {code} before it was ready (attempt {})", w.failed + 1));
+                self.asleep_again(w.held, w.failed);
+                if w.revealed {
+                    herdr::mark_asleep(&self.name);
+                }
                 let shown = if w.revealed { w.child.screen_text() } else { String::from_utf8_lossy(&w.output).into_owned() };
                 let why: Vec<String> = strip_escapes(&shown).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
                 let mut msg = format!("the resume exited ({code}) before it was ready");
                 for l in why.iter().rev().take(4).rev() {
                     msg.push_str(&format!("\r\n  │ {}", l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()));
                 }
-                self.wake_failed(w.held, w.failed, &msg);
-                if w.revealed {
-                    herdr::mark_asleep(&self.name);
-                }
+                say_wake_failed(&msg);
                 self.status.save();
                 None
             }
@@ -1226,7 +1236,7 @@ impl Session {
         let Some(leader) = self.child().map(|c| c.leader) else { return 128 + sig as i32 };
         self.reveal();
         let _ = kill(leader, sig);
-        let deadline = Instant::now() + scaled(KILL_GRACE_MS);
+        let deadline = Instant::now() + kill_grace();
         while Instant::now() < deadline {
             // Pass the agent's cleanup output through so it can restore the terminal.
             self.pump_output();
@@ -1336,16 +1346,17 @@ impl Session {
             }
         }
         let timed_out = Instant::now() >= w.deadline;
-        let reveal = blocked || elapsed >= scaled(REVEAL_AFTER_MS);
+        let reveal = blocked || elapsed >= reveal_after();
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
         let resting = w.child.cb().status.resting();
         // The per-agent check reads files or lists processes: not every poll.
         let check = quiet && resting && !blocked && w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
-        if check {
+        let ready = check && matches!(&self.phase, Phase::Waking(w) if self.at_resumed_prompt(w));
+        // Stamped once the check has run, so the gap counts from its end.
+        if check && let Phase::Waking(w) = &mut self.phase {
             w.checked_at = Some(Instant::now());
         }
-        let ready = check && matches!(&self.phase, Phase::Waking(w) if self.at_resumed_prompt(w));
         if crate::state::env("DEBUG_WAKE").is_some() {
             log(&format!("check_ready {:.1}s quiet={quiet} resting={resting} blocked={blocked} ready={ready}", elapsed.as_secs_f64()));
         }
@@ -1358,13 +1369,13 @@ impl Session {
                     Phase::Waking(w) => {
                         let since = *w.ready_since.get_or_insert_with(Instant::now);
                         // Waiting for the draft is not timing out, for as long as that takes.
-                        w.deadline = w.deadline.max(since + scaled(DRAFT_WAIT_MS + 2000));
+                        w.deadline = w.deadline.max(since + draft_wait() + scaled(2000));
                         since
                     }
                     _ => return,
                 };
                 match self.draft_restored() {
-                    None if since.elapsed() < scaled(DRAFT_WAIT_MS) => return,
+                    None if since.elapsed() < draft_wait() => return,
                     Some(true) => log("draft put back"),
                     _ => {
                         // The mod or extension couldn't: paste it, newlines as
@@ -1479,7 +1490,7 @@ impl Session {
                 return;
             }
             Phase::Stopping { child, since, .. } => {
-                if since.elapsed() >= scaled(KILL_GRACE_MS) {
+                if since.elapsed() >= kill_grace() {
                     child.kill();
                 }
                 return;
@@ -1782,7 +1793,9 @@ impl Session {
         }
         match agy::open_conversations(agent.as_raw() as u32).as_slice() {
             [] => return Some("no saved conversation yet".into()),
-            [id] if self.status.session_id.as_deref() != Some(id) => return Some("conversation changed; re-checking".into()),
+            [id] if self.status.session_id.as_deref() != Some(id) => {
+                return Some("conversation changed; re-checking".into());
+            }
             [_] => {}
             _ => return Some("several conversations open".into()),
         }
@@ -1790,7 +1803,9 @@ impl Session {
         match agy::prompt(screen) {
             None => return Some("agy dialog or picker open".into()),
             Some(agy::Prompt::Unknown) => return Some("unrecognized text in the prompt".into()),
-            Some(agy::Prompt::Draft(_)) if !self.cfg.sleep_with_draft => return Some("unsent text in the prompt".into()),
+            Some(agy::Prompt::Draft(_)) if !self.cfg.sleep_with_draft => {
+                return Some("unsent text in the prompt".into());
+            }
             _ => {}
         }
         if agy::mode(screen).is_none() {
@@ -1935,7 +1950,9 @@ impl Session {
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
         self.pump_output();
-        let why = self.held_by().or_else(|| (!self.can_resume()).then(|| "nothing to resume it with".to_string()));
+        // resume_plan first: it can be slow, and held_by then sees a hook that came in meanwhile.
+        let can_resume = self.can_resume();
+        let why = self.held_by().or_else(|| (!can_resume).then(|| "nothing to resume it with".to_string()));
         if let Some(why) = why {
             log(&format!("sleep called off: {why}"));
             return self.call_off(why, forced);
@@ -2133,7 +2150,8 @@ impl Session {
         self.stop_compacting();
         let Some((program, arg0, argv, cwd)) = self.resume_plan() else {
             log("wake: nothing to resume with");
-            self.wake_failed(held, failed, "could not resume: no command to resume it with");
+            self.asleep_again(held, failed);
+            say_wake_failed("could not resume: no command to resume it with");
             return;
         };
         log(&format!("wake with {} held bytes", held.len()));
@@ -2156,7 +2174,7 @@ impl Session {
                 self.phase = Phase::Waking(Waking {
                     child,
                     since: Instant::now(),
-                    deadline: Instant::now() + scaled(READY_TIMEOUT_MS),
+                    deadline: Instant::now() + ready_timeout(),
                     ready_since: None,
                     checked_at: None,
                     starts_before,
@@ -2171,19 +2189,25 @@ impl Session {
             }
             Err(e) => {
                 log(&format!("resume could not start: {e:#}"));
-                self.wake_failed(held, failed, &format!("could not resume: {}", printable(&format!("{e:#}"))));
+                self.asleep_again(held, failed);
+                say_wake_failed(&format!("could not resume: {}", printable(&format!("{e:#}"))));
             }
         }
         self.status.save();
     }
 
-    /// A wake that failed: asleep again with the keys typed for it, saying why.
-    fn wake_failed(&mut self, held: Vec<u8>, failed: u32, why: &str) {
+    /// A wake that failed: asleep again, on the sleep screen, with the keys
+    /// typed for it. The caller then says why (`say_wake_failed`).
+    fn asleep_again(&mut self, held: Vec<u8>, failed: u32) {
         self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
         self.status.asleep = true;
         self.draw_sleep_screen();
-        out(format!("\r\n  {why}\r\n  press a key to try again, Ctrl+C twice to quit\r\n").as_bytes());
     }
+}
+
+/// Under the sleep screen: why the wake failed, and what to do now.
+fn say_wake_failed(why: &str) {
+    out(format!("\r\n  {why}\r\n  press a key to try again, Ctrl+C twice to quit\r\n").as_bytes());
 }
 
 /// Claude's own prompt is what is on screen: its box with the `❯` input
