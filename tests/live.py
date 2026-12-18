@@ -106,7 +106,11 @@ def check(agent):
         ready = re.findall(r"ready after ([\d.]+)s", log)[-1]
         return agent, None, f"woke in {ready}s, total {time.time() - start:.0f}s"
     except Exception as e:
-        return agent, str(e), f"total {time.time() - start:.0f}s; log {r.log}"
+        # What it showed, for a look afterwards.
+        screen = os.path.join(r.run_dir, "screen.txt")
+        with open(screen, "wb") as f:
+            f.write(r.out[-20000:])
+        return agent, str(e), f"total {time.time() - start:.0f}s; log {r.log}; screen {screen}"
     finally:
         r.stop()
 
