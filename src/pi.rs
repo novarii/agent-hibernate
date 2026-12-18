@@ -17,6 +17,8 @@ use crate::state::{runtime_dir, write_atomic};
 
 pub const EXTENSION: &str = include_str!("../pi/agent-hibernate.ts");
 pub const STATE_ENV: &str = "AGENT_HIBERNATE_PI_STATE";
+/// The session id a resume expects; the draft goes back only into it.
+pub const EXPECT_ENV: &str = "AGENT_HIBERNATE_PI_SESSION";
 
 /// `pi <command>` subcommands, which never start a session.
 const SUBCOMMANDS: &[&str] = &["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"];

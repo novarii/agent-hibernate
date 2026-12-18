@@ -58,6 +58,11 @@ const KILL_GRACE: Duration = Duration::from_secs(15);
 /// Keys typed this recently always keep a session awake: the agent's own
 /// report of its prompt may not have caught up with them.
 const RECENT_INPUT_SECS: f64 = 3.0;
+/// Between replayed text and the Enter after it: Claude takes text and Enter
+/// arriving together as a paste, where Enter is a newline.
+const REPLAY_ENTER_GAP: Duration = Duration::from_millis(250);
+/// Stop reading the terminal while this much waits for the agent.
+const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
@@ -221,6 +226,11 @@ struct Waking {
     revealed: bool,
     /// Reached its prompt: from here, exiting is the user quitting.
     ready: bool,
+    /// Shown and in use past the timeout, held keys still waiting: exiting
+    /// is the user quitting too.
+    ready_for_exit: bool,
+    /// The agent is showing something that waits on the user (login, trust).
+    blocked: bool,
 }
 
 pub struct Session {
@@ -280,6 +290,10 @@ pub struct Session {
     /// Keys for the agent it hasn't taken yet: written as it reads, so a
     /// large paste can't stall the loop while the agent is busy writing.
     to_agent: Vec<u8>,
+    /// Held keys being replayed after a wake: each Enter is sent on its own,
+    /// a moment after the text before it (see `replay`).
+    replay_queue: std::collections::VecDeque<Vec<u8>>,
+    replay_next_at: Option<Instant>,
     quit: bool,
     failed_wakes: u32,
     ctrl_c_at: Option<Instant>,
@@ -420,6 +434,7 @@ impl Session {
                 cwd: cwd.to_string_lossy().into_owned(),
                 since: now(),
                 herdr_pane: herdr::pane(),
+                started: crate::state::process_started(me).unwrap_or_else(now),
                 ..Default::default()
             },
             cwd,
@@ -439,6 +454,8 @@ impl Session {
             wake_when_down: false,
             retry_input: vec![],
             to_agent: vec![],
+            replay_queue: Default::default(),
+            replay_next_at: None,
             quit: false,
             failed_wakes: 0,
             ctrl_c_at: None,
@@ -508,6 +525,11 @@ impl Session {
             .env("AGENT_HIBERNATE_ARG0", self.agent.name());
         if self.agent == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
+            // The draft is only for the session it came from.
+            match &self.status.session_id {
+                Some(id) if self.asleep || self.waking.is_some() => cmd.env(pi::EXPECT_ENV, id),
+                _ => cmd.env_remove(pi::EXPECT_ENV),
+            };
         }
         if self.agent == Agent::Agy {
             // Report state on our terminal without probing the outer one.
@@ -531,6 +553,7 @@ impl Session {
         }
         let child = crate::retry::spawn_now(&mut cmd).with_context(|| format!("starting {}", self.real.display()))?;
         self.to_agent.clear();
+        self.replay_queue.clear();
         drop(slave);
         nix::fcntl::fcntl(pty.master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK))?;
         self.parser = new_parser(&ws);
@@ -540,6 +563,7 @@ impl Session {
     }
 
     pub fn run(mut self) -> Result<i32> {
+        anyhow::ensure!(crate::state::runtime_ok(), "no private runtime directory to keep session state in");
         let signals = Signals::install()?;
         if self.agent == Agent::Claude {
             detect::refresh_in_background();
@@ -569,7 +593,10 @@ impl Session {
         loop {
             let master_fd = self.child.as_ref().map(|c| c.master.as_raw_fd());
             // A full queue for the agent: stop reading the terminal until it drains.
-            let stdin_flags = if self.to_agent.len() > 1 << 20 { PollFlags::empty() } else { PollFlags::POLLIN };
+            let queued = self.to_agent.len() + self.replay_queue.iter().map(Vec::len).sum::<usize>()
+                + self.waking.as_ref().map_or(0, |w| w.held_input.len()) + self.stopping_input.len();
+            // Only while an agent is there to take it; asleep, a key must always wake it.
+            let stdin_flags = if queued > QUEUE_LIMIT && self.child.is_some() { PollFlags::empty() } else { PollFlags::POLLIN };
             let mut fds = vec![
                 PollFd::new(stdin(), stdin_flags),
                 PollFd::new(signals.pipe.as_fd(), PollFlags::POLLIN),
@@ -581,7 +608,8 @@ impl Session {
                 }
                 fds.push(PollFd::new(unsafe { BorrowedFd::borrow_raw(fd) }, flags));
             }
-            let timeout = if self.waking.is_some() { WAKE_POLL } else { TICK };
+            let fast = self.waking.as_ref().is_some_and(|w| !w.revealed || w.since.elapsed() < READY_TIMEOUT) || !self.replay_queue.is_empty();
+            let timeout = if fast { WAKE_POLL } else { Duration::from_millis(250) };
             let _ = poll(&mut fds, PollTimeout::from(timeout.as_millis() as u16));
             let ready = |i: usize| fds.get(i).and_then(|f| f.revents()).is_some_and(|r| !r.is_empty());
             let writable = fds.get(2).and_then(|f| f.revents()).is_some_and(|r| r.contains(PollFlags::POLLOUT));
@@ -589,6 +617,9 @@ impl Session {
             drop(fds);
             if writable {
                 self.flush_to_agent();
+            }
+            if !self.replay_queue.is_empty() {
+                self.step_replay();
             }
 
             if sig_ready {
@@ -619,7 +650,8 @@ impl Session {
             }
             if take(&signals.wake_now) {
                 if self.asleep {
-                    self.wake(vec![]);
+                    let held = std::mem::take(&mut self.retry_input);
+                    self.wake(held);
                 } else if self.child.as_ref().is_some_and(|c| c.stopping_since.is_some()) {
                     self.wake_when_down = true;
                 }
@@ -693,11 +725,12 @@ impl Session {
             && !w.ready {
             // Held until the agent is at its prompt, even once its screen is
             // shown: a key there would go to whatever it shows first.
-            if w.revealed {
-                // A dialog it shows before the prompt (login, trust) gets keys.
-                if let Some(c) = &self.child {
-                    write_all(c.master.as_raw_fd(), data);
-                }
+            if w.revealed && (w.held_input.is_empty() || w.blocked) {
+                // A dialog it shows before the prompt (login, trust) gets the
+                // keys; held ones wait for the prompt, which is where they were
+                // typed for.
+                self.to_agent.extend_from_slice(data);
+                self.flush_to_agent();
                 self.last_input_at = now();
                 return;
             }
@@ -705,8 +738,12 @@ impl Session {
             self.draw_waking_screen();
         } else if let Some(child) = &self.child {
             if child.stopping_since.is_none() {
-                self.to_agent.extend_from_slice(data);
-                self.flush_to_agent();
+                if self.replay_queue.is_empty() {
+                    self.to_agent.extend_from_slice(data);
+                } else {
+                    self.replay_queue.push_back(data.to_vec()); // after the replay, in order
+                }
+                self.step_replay();
                 self.last_activity = Instant::now();
                 self.last_input_at = now();
             } else {
@@ -772,7 +809,15 @@ impl Session {
         // Exited while resuming, before it was ever ready: the resume failed
         // (a flag it rejects, a conversation it can't open, a crash). Stay
         // asleep with what was typed, show why, and let a key try again.
-        let failed_wake = self.waking.as_ref().filter(|w| !w.ready).map(|w| (w.held_input.clone(), w.output.clone()));
+        let failed_wake = self.waking.as_ref().filter(|w| !w.ready && !w.ready_for_exit).map(|w| (w.held_input.clone(), w.output.clone()));
+        // Keys the agent never took: kept for the next wake.
+        let mut untaken = std::mem::take(&mut self.to_agent);
+        untaken.extend(self.replay_queue.drain(..).flatten());
+        self.replay_next_at = None;
+        if hibernating && failed_wake.is_none() {
+            untaken.extend_from_slice(&self.stopping_input);
+            self.stopping_input = untaken;
+        }
         self.waking = None;
         self.child = None;
         self.status.child_pid = None;
@@ -820,7 +865,8 @@ impl Session {
         herdr::mark_asleep(self.agent.name());
         self.status.save();
         let keys = std::mem::take(&mut self.stopping_input);
-        if !keys.is_empty() || std::mem::take(&mut self.wake_when_down) {
+        let asked = std::mem::take(&mut self.wake_when_down);
+        if !keys.is_empty() || asked {
             self.wake(keys);
         }
         None
@@ -865,7 +911,7 @@ impl Session {
                 }
             }
         }
-        if let Some(agent) = self.child.as_ref().and_then(|c| c.claude) {
+        if let Some(agent) = self.child.as_ref().and_then(|c| c.claude).or_else(|| child_of(pid)) {
             let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
         }
         let _ = kill(pid, Signal::SIGKILL);
@@ -914,12 +960,15 @@ impl Session {
         }
         let (ready, state) = match self.agent {
             Agent::Claude => {
-                let started = !self.track_timers || self.hooks().session_starts > starts_before;
+                let hooks = self.hooks();
+                let started = !self.track_timers || hooks.session_starts > starts_before;
+                // On the conversation it was asked to resume.
+                let same = self.claude_session_id(&hooks).is_none_or(|id| self.status.session_id.as_deref() == Some(id.as_str()));
                 // Ready once claude has drawn its prompt box and is not busy. An
                 // empty screen also classifies as idle, so the box is required.
                 let text = self.screen_text();
                 let state = self.detect().state;
-                (started && state == detect::State::Idle && detect::prompt_box_body(&text).is_some(), state)
+                (started && same && state == detect::State::Idle && at_prompt(&text), state)
             }
             Agent::Pi => {
                 // The state file was cleared before the resume: a session_start
@@ -927,7 +976,8 @@ impl Session {
                 let st = self.pi_state();
                 let state = if st.dialogs > 0 { detect::State::Blocked } else { detect::State::Unknown };
                 // On the session it was asked to resume, not a fresh one.
-                let same = self.pi_resume.as_ref().is_none_or(|(f, _)| st.session_file.as_deref() == Some(f.as_str()));
+                let same = self.pi_resume.as_ref().is_none_or(|(f, _)| st.session_file.as_deref() == Some(f.as_str()))
+                    && (self.status.session_id.is_none() || st.session_id == self.status.session_id);
                 (st.starts > 0 && same && !st.busy && st.dialogs == 0, state)
             }
             Agent::Agy => {
@@ -935,7 +985,10 @@ impl Session {
                 // reports idle and its prompt box is drawn.
                 let r = self.parser.callbacks().agy.clone().unwrap_or_default();
                 let state = if r.state == "blocked" { detect::State::Blocked } else { detect::State::Unknown };
-                (r.idle() && agy::prompt(self.parser.screen()).is_some(), state)
+                let pid = self.child.as_ref().and_then(|c| c.claude).map(|p| p.as_raw() as u32);
+                let want = self.agy_resume.as_ref().map(|(id, _)| id.clone());
+                let same = pid.is_some_and(|p| agy::open_conversations(p).as_slice() == want.as_slice());
+                (r.idle() && same && agy::prompt(self.parser.screen()).is_some(), state)
             }
         };
         if ready && self.draft.is_some() {
@@ -948,11 +1001,10 @@ impl Session {
                     // newlines (bracketed paste), never as Enter.
                     log("draft not put back by the agent; pasting it");
                     let bracketed = self.parser.screen().bracketed_paste();
-                    if let (Some(d), Some(c)) = (&self.draft, &self.child) {
-                        write_all(c.master.as_raw_fd(), &draft::paste(d, bracketed));
+                    if let Some(d) = &self.draft {
+                        let paste = draft::paste(d, bracketed);
+                        self.replay_queue.push_back(paste);
                     }
-                    std::thread::sleep(Duration::from_millis(250));
-                    self.pump_output(&mut vec![0u8; 64 * 1024]);
                 }
             }
             self.draft = None;
@@ -966,13 +1018,15 @@ impl Session {
             let held = std::mem::take(&mut self.waking.as_mut().unwrap().held_input);
             if !held.is_empty() {
                 self.replay(&held);
-                // Let the echo of the last keys land before showing the screen.
-                std::thread::sleep(Duration::from_millis(100));
-                self.pump_output(&mut vec![0u8; 64 * 1024]);
                 self.last_input_at = now();
+            } else {
+                self.step_replay(); // a pasted draft
             }
             self.finish_waking();
             return;
+        }
+        if let Some(w) = &mut self.waking {
+            w.blocked = state == detect::State::Blocked;
         }
         // A login, trust or other dialog came up first: show it and pass keys
         // through. The held input waits for the prompt box.
@@ -983,9 +1037,23 @@ impl Session {
             self.reveal();
         }
         // Never type held keys into whatever is on screen now: they wait
-        // (shown on the agent's screen is enough) until its prompt is up.
-        if elapsed >= READY_TIMEOUT && self.waking.as_ref().is_some_and(|w| !w.revealed) {
-            self.reveal();
+        // until its prompt is up. Past the timeout the agent is on screen and
+        // in use; with nothing held, the wake is simply over.
+        if elapsed >= READY_TIMEOUT && !self.waking.as_ref().is_some_and(|w| w.blocked) {
+            // Up and on screen, but not at the prompt it resumed (another
+            // conversation, a screen the rules don't know): it is awake, and
+            // its own checks take over. Held keys are never typed into it;
+            // they are put in the agent's view as text, not submitted.
+            let held = self.waking.as_mut().map(|w| std::mem::take(&mut w.held_input)).unwrap_or_default();
+            let text = typed_preview(&held).replace(" ⏎ ", " ");
+            if !text.trim().is_empty() {
+                log(&format!("not ready by the timeout; held keys left unsent: {text:?}"));
+                herdr::notify("agent-hibernate", &format!("not sent after the wake: {text}"));
+            }
+            if self.draft.take().is_some() {
+                log(&format!("not ready by the timeout; the draft is left in {}", draft::in_path(self.me).display()));
+            }
+            self.finish_waking();
         }
     }
 
@@ -993,11 +1061,17 @@ impl Session {
         self.reveal();
         self.waking = None;
         self.failed_wakes = 0;
+        self.retry_input.clear();
         self.last_activity = Instant::now();
     }
 
     fn tick(&mut self) {
         if self.waking.is_some() {
+            if let Some(c) = &mut self.child
+                && c.claude.is_none()
+            {
+                c.claude = child_of(c.pid);
+            }
             return;
         }
         if let Some(c) = &mut self.child
@@ -1251,8 +1325,9 @@ impl Session {
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
         }
-        // Keys just typed may not have reached the agent's own report yet.
-        if now() - self.last_input_at < RECENT_INPUT_SECS {
+        // Keys just typed, or still queued, may not have reached the agent's
+        // own report yet.
+        if !self.to_agent.is_empty() || !self.replay_queue.is_empty() || now() - self.last_input_at < RECENT_INPUT_SECS {
             return Some("typing".into());
         }
         // Not yet known which process is the agent: none of its checks can run.
@@ -1277,6 +1352,10 @@ impl Session {
             return Some("--settings passed; cannot track timers".into());
         }
         let hooks = self.hooks();
+        // The hooks report timers and compaction; without them those can't be seen.
+        if hooks.session_starts == 0 {
+            return Some("hooks not reporting".into());
+        }
         let Some(id) = self.claude_session_id(&hooks) else {
             return Some("no session id yet".into());
         };
@@ -1315,7 +1394,7 @@ impl Session {
         // An unknown screen also reads as idle: only sleep with the prompt
         // box in view, not under a dialog or panel the rules don't know.
         let text = self.screen_text();
-        let Some(body) = detect::prompt_box_body(&text) else {
+        let Some(body) = detect::prompt_box_body(&text).filter(|_| at_prompt(&text)) else {
             return Some("no prompt box on screen".into());
         };
         // Unless the prompt box is visibly empty, assume a draft is waiting.
@@ -1443,6 +1522,14 @@ impl Session {
             self.status.session_id = st.session_id.or(self.status.session_id.take());
         }
         self.status.title = self.title();
+        // The steps above take time (agy's title, process lists): look again.
+        self.pump_output(&mut vec![0u8; 64 * 1024]);
+        if let Some(why) = self.held_by() {
+            log(&format!("sleep called off: {why}"));
+            self.status.held_by = Some(why);
+            self.draft = None;
+            return;
+        }
         if let Some(c) = &mut self.child {
             c.stopping_since = Some(Instant::now());
         }
@@ -1458,26 +1545,52 @@ impl Session {
     /// with nothing on screen showing it), Enter would start a background agent
     /// task. Close the panel and drop the rest rather than submit there.
     fn replay(&mut self, data: &[u8]) {
-        let Some(fd) = self.child.as_ref().map(|c| c.master.as_raw_fd()) else { return };
-        let mut buf = vec![0u8; 64 * 1024];
         let (mut start, mut i) = (0, 0);
         while i < data.len() {
             let Some(enter) = ENTERS.iter().find(|e| data[i..].starts_with(e)) else {
                 i += 1;
                 continue;
             };
-            write_all(fd, &data[start..i]);
-            std::thread::sleep(Duration::from_millis(250));
-            self.pump_output(&mut buf);
-            if self.agent == Agent::Claude && agents_panel_open(&self.screen_text()) {
-                write_all(fd, b"\x1b");
-                return;
+            if start < i {
+                self.replay_queue.push_back(data[start..i].to_vec());
             }
-            write_all(fd, enter);
+            self.replay_queue.push_back(enter.to_vec());
             i += enter.len();
             start = i;
         }
-        write_all(fd, &data[start..]);
+        if start < data.len() {
+            self.replay_queue.push_back(data[start..].to_vec());
+        }
+        self.step_replay();
+    }
+
+    /// Feed the replay to the agent without blocking: text goes on the write
+    /// queue at once; an Enter waits until the text before it was taken and
+    /// a moment has passed, then (Claude) checks focus isn't on the agents
+    /// panel, where Enter would start a background task instead.
+    fn step_replay(&mut self) {
+        while let Some(front) = self.replay_queue.front() {
+            if !ENTERS.contains(&front.as_slice()) {
+                let chunk = self.replay_queue.pop_front().unwrap_or_default();
+                self.to_agent.extend_from_slice(&chunk);
+                self.replay_next_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+                continue;
+            }
+            if !self.to_agent.is_empty() || self.replay_next_at.is_some_and(|t| Instant::now() < t) {
+                break; // after the text is in and has been drawn
+            }
+            if self.agent == Agent::Claude && agents_panel_open(&self.screen_text()) {
+                // Close it; keep the rest as text to see, never submitted there.
+                self.to_agent.extend_from_slice(b"\x1b");
+                let rest: Vec<u8> = self.replay_queue.drain(..).filter(|c| !ENTERS.contains(&c.as_slice())).flatten().collect();
+                self.to_agent.extend_from_slice(&rest);
+                break;
+            }
+            let enter = self.replay_queue.pop_front().unwrap_or_default();
+            self.to_agent.extend_from_slice(&enter);
+            self.replay_next_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+        }
+        self.flush_to_agent();
     }
 
     fn draw_sleep_screen(&self) {
@@ -1585,19 +1698,31 @@ impl Session {
             }
         }
         log(&format!("resume with {argv:?}"));
-        self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false, ready: false });
+        self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false, ready: false, ready_for_exit: false, blocked: false });
         self.draw_waking_screen();
         if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
-            self.waking = None;
-            out(format!("\r\nagent-hibernate: could not resume: {e:#}\r\n  press a key to try again; Ctrl+C twice to quit\r\n").as_bytes());
+            if let Some(w) = self.waking.take() {
+                self.retry_input = w.held_input;
+            }
+            self.failed_wakes += 1;
+            log(&format!("resume could not start: {e:#}"));
             self.asleep = true;
             self.status.asleep = true;
+            self.draw_sleep_screen();
+            out(format!("\r\n  could not resume: {}\r\n  press a key to try again, Ctrl+C twice to quit\r\n", printable(&format!("{e:#}"))).as_bytes());
             self.status.save();
             return;
         }
         self.status.since = now();
         self.status.save();
     }
+}
+
+/// Claude's own prompt is what is on screen: its box with the `❯` input
+/// line, and not the agents panel, which draws a similar box.
+fn at_prompt(screen: &str) -> bool {
+    !agents_panel_open(screen)
+        && detect::prompt_box_body(screen).is_some_and(|b| b.lines().next().is_some_and(|l| l.trim_start().starts_with('❯')))
 }
 
 /// Claude's agents panel, open for a new task: typing there and pressing
@@ -1716,5 +1841,15 @@ mod tests {
     #[test]
     fn strips_escapes() {
         assert_eq!(strip_escapes("\x1b[31merror:\x1b[0m bad flag\r\n\x1b]0;t\x07ok"), "error: bad flag\nok");
+    }
+
+    #[test]
+    fn prompt_means_claudes_input_line() {
+        let prompt = "hi\n────────\n❯ half typed\n────────\nfooter";
+        assert!(at_prompt(prompt));
+        let dialog = "x\n────────\n Choose a workspace\n────────\n";
+        assert!(!at_prompt(dialog));
+        let panel = "────────\n❯ describe a task for a new session\n────────\n";
+        assert!(!at_prompt(panel));
     }
 }

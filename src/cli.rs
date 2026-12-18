@@ -99,6 +99,7 @@ fn watch() -> Result<()> {
     use nix::sys::termios::{self, SetArg};
     use std::io::Write;
     use std::os::fd::BorrowedFd;
+    anyhow::ensure!(crate::state::runtime_ok(), "no private runtime directory");
     let stdin = unsafe { BorrowedFd::borrow_raw(0) };
     let saved = termios::tcgetattr(stdin).ok();
     if let Some(t) = &saved {
@@ -108,7 +109,7 @@ fn watch() -> Result<()> {
     }
     let mut stdout = std::io::stdout();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
         let _ = signal_hook::flag::register(sig, stop.clone());
     }
     let _ = write!(stdout, "\x1b[?1049h\x1b[?25l");
@@ -234,17 +235,44 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
 /// A shim we may replace: missing, or a symlink to this program (either name).
 fn ours_or_missing(path: &std::path::Path) -> bool {
     let Ok(m) = path.symlink_metadata() else { return true };
-    m.file_type().is_symlink()
-        && std::fs::read_link(path).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME)
+    if !m.file_type().is_symlink() {
+        return false;
+    }
+    let target = std::fs::read_link(path).ok();
+    let named = target.as_ref().and_then(|t| t.file_name()).is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME);
+    // Pointing at this binary, or at a copy of it that answers as one.
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    named && (path.canonicalize().ok() == me || answers_as_us(path))
+}
+
+/// A binary that prints "agent-hibernate <v>" or "claude-hibernate <v>" for --version.
+fn answers_as_us(path: &std::path::Path) -> bool {
+    let Ok(real) = path.canonicalize() else { return true }; // dangling: an old install removed
+    std::process::Command::new(&real)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            let v = String::from_utf8_lossy(&o.stdout);
+            v.starts_with("agent-hibernate ") || v.starts_with("claude-hibernate ")
+        })
+}
+
+/// Point `link` at `exe` in one step (a new link renamed over the old).
+fn replace_link(exe: &std::path::Path, link: &std::path::Path) -> Result<()> {
+    let tmp = link.with_extension(format!("new{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    symlink(exe, &tmp)?;
+    std::fs::rename(&tmp, link)?;
+    Ok(())
 }
 
 fn place_shim(exe: &std::path::Path, shim: &std::path::Path) -> Result<()> {
     if !ours_or_missing(shim) {
         bail!("{} exists and is not an agent-hibernate shim; move it away first", shim.display());
     }
-    let _ = std::fs::remove_file(shim);
-    symlink(exe, shim)?;
+    replace_link(exe, shim)?;
     println!("shim       {} -> {}", shim.display(), exe.display());
     Ok(())
 }
@@ -255,11 +283,17 @@ pub fn install(write_rc: bool) -> Result<()> {
     // Shims the pre-rename install left go to this binary first, so finding
     // the real binaries below can't pick the old wrapper.
     let legacy = legacy_shim_dir();
+    let dir = shim_dir();
+    // Check every path first, so a refusal changes nothing.
+    for name in ["claude", "pi", "agy"] {
+        if !ours_or_missing(&dir.join(name)) {
+            bail!("{} exists and is not an agent-hibernate shim; move it away first", dir.join(name).display());
+        }
+    }
     for name in ["claude", "pi", "agy"] {
         let old = legacy.join(name);
         if old.symlink_metadata().is_ok() && ours_or_missing(&old) {
-            let _ = std::fs::remove_file(&old);
-            symlink(&exe, &old)?;
+            replace_link(&exe, &old)?;
             println!("updated    {} -> {}", old.display(), exe.display());
         }
     }
@@ -271,7 +305,6 @@ pub fn install(write_rc: bool) -> Result<()> {
     if real.iter().all(|(_, r)| r.is_none()) {
         bail!("found none of claude, pi or agy; install one first");
     }
-    let dir = shim_dir();
     std::fs::create_dir_all(&dir)?;
     for (name, r) in &real {
         let Some(r) = r else { continue };
@@ -287,7 +320,7 @@ pub fn install(write_rc: bool) -> Result<()> {
     }
 
     let path = config_path();
-    if !path.exists() {
+    if path.symlink_metadata().is_err() {
         // From the environment only for this run, not saved.
         cfg = toml::from_str("").unwrap_or_default();
         let s = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());

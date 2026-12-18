@@ -11,7 +11,9 @@ import * as fs from "node:fs";
 
 const STATE = process.env.AGENT_HIBERNATE_PI_STATE;
 const DRAFT_IN = process.env.AGENT_HIBERNATE_DRAFT_IN;
+const EXPECT = process.env.AGENT_HIBERNATE_PI_SESSION;
 delete process.env.AGENT_HIBERNATE_DRAFT_IN; // not for pi's own children
+delete process.env.AGENT_HIBERNATE_PI_SESSION;
 
 interface State {
   pid: number;
@@ -177,7 +179,8 @@ export default function (pi: any) {
     if (timer) clearInterval(timer);
     timer = setInterval(poll, 1000);
     timer.unref?.();
-    if (DRAFT_IN && state.draft_restored === 0 && ctx.hasUI) {
+    // Only into the session the draft came from (not a fresh one pi made).
+    if (DRAFT_IN && state.draft_restored === 0 && ctx.hasUI && (!EXPECT || state.session_id === EXPECT)) {
       try {
         const text = JSON.parse(fs.readFileSync(DRAFT_IN, "utf8")).text ?? "";
         if (text) ctx.ui.setEditorText(text);

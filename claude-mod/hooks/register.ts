@@ -14,6 +14,7 @@ let lastAt = 0
 let restored = 0
 let draft = ''
 let tries = 0
+let restoring = false
 
 /** Writes the prompt box to `out` on a change, and every few seconds so the
  *  wrapper can tell a report is newer than the last key it passed through.
@@ -31,10 +32,15 @@ async function report($: any, force: boolean) {
 
 /** The prompt box mounts after session.start: try until it takes the draft. */
 async function restore($: any) {
+  if (!draft) {
+    restoring = false
+    return
+  }
   const filled = await $.prompt.fill({ text: draft, mode: 'replace' })
   if (filled.isFilled || ++tries >= 60) {
     restored = filled.isFilled ? await $.clock.now() : -1
     draft = '' // once: a later session.start in this process must not fill it again
+    restoring = false
     await report($, true)
     return
   }
@@ -56,7 +62,10 @@ export const register: Register = on => {
       }
       await $.env.set('AGENT_HIBERNATE_DRAFT_IN', undefined)
     }
-    if (draft && !restored) $.clock.after(0, () => void restore($))
+    if (draft && !restored && !restoring) {
+      restoring = true
+      $.clock.after(0, () => void restore($))
+    }
     $.clock.every(1000, () => void report($, false))
     await report($, true)
     return r

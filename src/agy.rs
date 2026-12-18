@@ -167,7 +167,10 @@ pub fn open_conversations(pid: u32) -> Vec<String> {
 /// Commands agy runs for the agent (in their own process group); MCP
 /// servers share agy's group.
 pub fn tool_processes(pid: u32) -> Vec<String> {
-    let Ok(o) = Command::new("ps").args(["-ww", "-A", "-o", "pid=,ppid=,pgid=,args="]).output() else { return vec!["(could not list processes)".into()] };
+    let failed = || vec!["(could not list processes)".to_string()];
+    let Some(o) = Command::new("ps").args(["-ww", "-A", "-o", "pid=,ppid=,pgid=,args="]).output().ok().filter(|o| o.status.success()) else {
+        return failed();
+    };
     let text = String::from_utf8_lossy(&o.stdout);
     let rows: Vec<(u32, u32, u32, String)> = text
         .lines()
@@ -178,7 +181,7 @@ pub fn tool_processes(pid: u32) -> Vec<String> {
             Some((p, pp, g, args))
         })
         .collect();
-    let Some(group) = rows.iter().find(|r| r.0 == pid).map(|r| r.2) else { return vec![] };
+    let Some(group) = rows.iter().find(|r| r.0 == pid).map(|r| r.2) else { return failed() };
     rows.iter().filter(|r| r.1 == pid && r.2 != group).map(|r| r.3.chars().take(40).collect()).collect()
 }
 
@@ -292,6 +295,14 @@ pub fn title(real: &std::path::Path, id: &str) -> Option<String> {
             return None;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    // The reader ends when the pipe closes; don't wait on a grandchild holding it.
+    let until = Instant::now() + Duration::from_millis(500);
+    while !reader.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !reader.is_finished() {
+        return None;
     }
     parse_title(&reader.join().ok()?, id)
 }

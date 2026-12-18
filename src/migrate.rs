@@ -147,7 +147,8 @@ fn pending_timers(path: &PathBuf) -> Vec<String> {
     let mut state = HookState::default();
     let mut uses: std::collections::HashMap<String, (String, Value, f64)> = Default::default();
     for line in text.lines() {
-        if !line.contains("ScheduleWakeup") && !line.contains("Cron") {
+        // Results name only the tool_use_id; uses name the tool.
+        if !line.contains("ScheduleWakeup") && !line.contains("Cron") && !line.contains("tool_result") {
             continue;
         }
         let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
@@ -244,10 +245,16 @@ fn check(agent: &Value, later: bool) -> Verdict {
     if info["shell_pid"].as_u64().is_none() || ppid(pid) != info["shell_pid"].as_u64() {
         return Verdict::Skip("claude is not running directly under the pane's shell".into());
     }
+    // Claude's own record follows the agents panel switching conversations.
+    if let Some(shown) = crate::state::claude_registry(pid as u32).and_then(|r| r["sessionId"].as_str().map(str::to_string))
+        && shown != session_id
+    {
+        return Verdict::Skip("conversation changed; herdr hasn't caught up".into());
+    }
     if !later {
         let screen = pane_text(&pane);
         let title = agent["terminal_title"].as_str().unwrap_or("");
-        if screen.contains("enter to return") {
+        if screen.contains("enter to return") || screen.to_lowercase().contains("describe a task for a new session") {
             return Verdict::Skip("the agents panel has keyboard focus".into());
         }
         let state = detect::claude().detect(&screen, title).state;
@@ -330,12 +337,12 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
     // Checked again now: since the survey it may have started work, or the
     // pane may run another conversation.
     let agent = herdr_json(&["agent", "get", &p.pane]).context("reading the agent again")?;
-    match check(&agent["agent"], false) {
-        Verdict::Move(now) if now.pid == p.pid && now.session_id == p.session_id => {}
+    let p = &match check(&agent["agent"], false) {
+        Verdict::Move(now) if now.pid == p.pid && now.session_id == p.session_id => now, // fresh mode and cwd
         Verdict::Move(_) => bail!("the pane runs another claude now; left it"),
         Verdict::Skip(why) => bail!("not moved: {why}"),
         Verdict::Quiet => bail!("claude is gone from the pane"),
-    }
+    };
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(p.pid as i32), nix::sys::signal::Signal::SIGTERM)
         .context("stopping claude")?;
     if !wait_until(Duration::from_secs(20), || !alive(p.pid)) {
@@ -370,7 +377,7 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
     if !wrapped {
         bail!("claude restarted but not under agent-hibernate; check the pane");
     }
-    if agent["agent"]["agent_session"]["value"].as_str().is_some_and(|id| id != p.session_id) {
+    if agent["agent"]["agent_session"]["value"].as_str() != Some(p.session_id.as_str()) {
         bail!("claude restarted on another conversation; resume {} there", p.session_id);
     }
     if let Some(name) = &p.name

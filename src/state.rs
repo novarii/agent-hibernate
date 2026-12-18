@@ -53,9 +53,26 @@ fn private_dir(dir: &Path) -> bool {
         return false;
     }
     if m.mode() & 0o077 != 0 {
-        return fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok();
+        if fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        // It was open to others: drop anything in it that isn't ours or is a link.
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let bad = fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink() || m.uid() != unsafe { libc::getuid() });
+                if bad {
+                    let _ = fs::remove_file(e.path()).or_else(|_| fs::remove_dir_all(e.path()));
+                }
+            }
+        }
     }
     true
+}
+
+/// Whether a private runtime directory could be had; checked before a
+/// session or `status --watch` touches the terminal.
+pub fn runtime_ok() -> bool {
+    !runtime_dir().as_os_str().is_empty()
 }
 
 pub fn runtime_dir() -> PathBuf {
@@ -66,12 +83,15 @@ pub fn runtime_dir() -> PathBuf {
             return dir;
         }
         // Someone else holds the usual name: use a fresh private one.
-        let alt = std::env::temp_dir().join(format!("agent-hibernate-{}-{}", unsafe { libc::getuid() }, std::process::id()));
-        if !private_dir(&alt) {
-            eprintln!("agent-hibernate: no private runtime directory ({} is not ours)", dir.display());
-            std::process::exit(1);
+        // Someone else holds the usual name: the same private fallback for
+        // every process of this user, so `status` still finds the sessions.
+        let home_dir = home().join(".local/state/agent-hibernate/run");
+        if private_dir(&home_dir) {
+            return home_dir;
         }
-        alt
+        // Nothing private to be had: refuse to run (callers check this
+        // before touching the terminal), rather than share state.
+        PathBuf::new()
     })
     .clone()
 }
@@ -102,7 +122,7 @@ pub fn legacy_shim_dir() -> PathBuf {
 pub fn migrate_legacy_config() {
     let new = config_path();
     let old = config_dir(LEGACY_NAME).join("config.toml");
-    if !new.exists()
+    if new.symlink_metadata().is_err()
         && let Ok(text) = fs::read(&old)
     {
         let _ = fs::create_dir_all(new.parent().unwrap_or(Path::new("/")));
@@ -245,6 +265,9 @@ pub struct Status {
     /// The agent's RSS just before it was stopped, for `status` savings.
     pub freed_kb: u64,
     pub herdr_pane: Option<String>,
+    /// When the wrapper process started (epoch seconds): with the PID, which
+    /// process this record is, so a reused PID isn't mistaken for it.
+    pub started: f64,
 }
 
 impl Status {
@@ -273,17 +296,46 @@ impl Status {
             .filter_map(|d| fs::read_dir(d).ok())
             .flat_map(|entries| entries.flatten())
             .filter_map(|e| {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::symlink_metadata(e.path()).ok()?;
+                if !m.is_file() || m.uid() != unsafe { libc::getuid() } {
+                    return None;
+                }
                 let name = e.file_name();
                 let pid: u32 = name.to_str()?.strip_suffix(".json")?.parse().ok()?;
                 let s = serde_json::from_str::<Status>(&fs::read_to_string(e.path()).ok()?).ok()?;
                 (s.pid == pid && pid > 1 && pid <= i32::MAX as u32).then_some(s)
             })
-            .filter(|s| is_wrapper_pid(s.pid))
+            .filter(|s| {
+                if s.started > 0.0 {
+                    // Within a few seconds of when that process started.
+                    process_started(s.pid).is_some_and(|t| (t - s.started).abs() < 5.0)
+                } else {
+                    is_wrapper_pid(s.pid) // a record from the pre-rename binary
+                }
+            })
             .collect();
         out.sort_by_key(|s| s.pid);
         out.dedup_by_key(|s| s.pid);
         out
     }
+}
+
+/// When a process started, from `ps -o etime=` (`[[dd-]hh:]mm:ss`).
+pub fn process_started(pid: u32) -> Option<f64> {
+    let o = std::process::Command::new("ps").args(["-o", "etime=", "-p", &pid.to_string()]).output().ok()?;
+    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<f64>().ok()?, r.to_string()),
+        None => (0.0, t),
+    };
+    let parts: Vec<f64> = rest.split(':').map(|p| p.parse::<f64>().ok()).collect::<Option<_>>()?;
+    let secs = match parts.as_slice() {
+        [m, s] => m * 60.0 + s,
+        [h, m, s] => h * 3600.0 + m * 60.0 + s,
+        _ => return None,
+    };
+    Some(now() - days * 86400.0 - secs)
 }
 
 /// A live process running this program (either name): not a stale status
@@ -297,9 +349,32 @@ fn is_wrapper_pid(pid: u32) -> bool {
     };
     let comm = String::from_utf8_lossy(&o.stdout);
     let base = comm.trim().rsplit('/').next().unwrap_or("");
-    // Started through a shim, the process is named after the agent. Linux
-    // cuts names to 15 bytes ("claude-hibernat").
-    matches!(base, "agent-hibernate" | "claude-hibernate" | "claude-hibernat" | "claude" | "pi" | "agy") || exe_is_ours(pid)
+    if std::path::Path::new(&format!("/proc/{pid}/exe")).exists() {
+        return exe_is_ours(pid); // Linux: the binary itself decides
+    }
+    // macOS: started through a shim, the wrapper is named after the agent,
+    // like the real agent is. A wrapper has a `__pty-leader` child (awake),
+    // or no agent child at all (asleep); a real agent has neither marker.
+    match base {
+        "agent-hibernate" | "claude-hibernate" => true,
+        "claude" | "pi" | "agy" => wrapper_by_children(pid),
+        _ => false,
+    }
+}
+
+fn wrapper_by_children(pid: u32) -> bool {
+    let Ok(o) = std::process::Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output() else { return false };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let kids: Vec<&str> = text
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pp, args) = l.split_once(char::is_whitespace)?;
+            (pp == pid.to_string()).then_some(args.trim_start())
+        })
+        .collect();
+    // Awake: its PTY leader. Asleep: no children, or only a compactor (`claude -p`).
+    kids.iter().any(|a| a.contains("__pty-leader")) || kids.iter().all(|a| a.contains(" -p ") && a.contains("/compact"))
 }
 
 fn exe_is_ours(pid: u32) -> bool {
@@ -364,8 +439,8 @@ pub fn session_open_elsewhere(session_id: &str, except: Option<u32>) -> bool {
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp{}-{nanos}", std::process::id()));
     let ok = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -387,4 +462,15 @@ pub fn cleanup(pid: u32) {
     let _ = fs::remove_file(crate::pi::PiState::path(pid));
     let _ = fs::remove_file(crate::draft::out_path(pid));
     let _ = fs::remove_file(crate::draft::in_path(pid));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_time_of_this_process() {
+        let t = process_started(std::process::id()).unwrap();
+        assert!((now() - t).abs() < 120.0);
+    }
 }
