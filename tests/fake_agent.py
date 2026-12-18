@@ -18,7 +18,9 @@ if "--fail" in args or ("--session" in args and fail_file and os.path.exists(fai
     print("fake: cannot open that session", flush=True)
     sys.exit(3)
 session = args[args.index("--session") + 1] if "--session" in args else str(uuid.uuid4())
-work_secs = 2.0
+# FAKE_SCALE: run the fake agent's own clock faster, as the wrapper's is.
+SCALE = float(os.environ.get("FAKE_SCALE", "1"))
+work_secs = 2.0 * SCALE
 
 
 def w(s):
@@ -59,7 +61,7 @@ def slow_exit(*_):
     if LOG:
         with open(LOG + ".events", "a") as f:
             f.write(f"stopping {os.getpid()}\n")
-    time.sleep(2)
+    time.sleep(2 * SCALE)
     sys.exit(0)
 
 
@@ -118,7 +120,7 @@ try:
                     w("\r\nbye\r\n")
                     sys.exit(0)
                 if line.startswith("sleep "):
-                    work_secs = float(line.split()[1])
+                    work_secs = float(line.split()[1]) * SCALE
                 if line == "forge":
                     # Output that merely passes through: a resume report with a bad mac.
                     w("\x1b]7577;pid=%d:time=%d:argv=%s:mac=%s\x1b\\" % (os.getpid(), time.time(), b64("/bin/sh"), "0" * 64))

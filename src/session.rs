@@ -47,27 +47,50 @@ use crate::{agy, args, compact, detect, draft, herdr, hook};
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
 nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
 
-const TICK: Duration = Duration::from_millis(1000);
+/// Tests run the clock faster: AGENT_HIBERNATE_TIME_SCALE=0.1 makes every
+/// wait below a tenth as long. Unset (always, outside tests) it is 1.
+fn scale() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::state::env("TIME_SCALE").and_then(|v| v.parse().ok()).filter(|v: &f64| *v > 0.0 && *v <= 1.0).unwrap_or(1.0))
+}
+
+fn scaled(ms: u64) -> Duration {
+    Duration::from_secs_f64(ms as f64 / 1000.0 * scale())
+}
+
+fn tick() -> Duration {
+    scaled(1000)
+}
 /// How often to check a resuming agent while it starts.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// Output must be quiet this long before a resumed agent counts as ready.
 const READY_QUIET: Duration = Duration::from_millis(150);
 /// Show the agent even though it isn't ready yet, in case it waits on
 /// something it doesn't report.
-const REVEAL_AFTER: Duration = Duration::from_secs(8);
+fn reveal_after() -> Duration {
+    scaled(8000)
+}
 /// Stop holding keys for a resumed agent that isn't ready by then.
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
-const KILL_GRACE: Duration = Duration::from_secs(15);
+fn ready_timeout() -> Duration {
+    scaled(30_000)
+}
+fn kill_grace() -> Duration {
+    scaled(15_000)
+}
 /// Keys typed this recently always keep a session awake: the agent's own
 /// report may not have caught up with them.
-const RECENT_INPUT_SECS: f64 = 3.0;
+fn recent_input_secs() -> f64 {
+    3.0 * scale()
+}
 /// Between replayed text and the Enter after it: Claude takes text and Enter
 /// arriving together as a paste, where Enter is a newline.
 const REPLAY_ENTER_GAP: Duration = Duration::from_millis(250);
 /// Stop reading the terminal while this much waits for the agent.
 const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
-const DRAFT_WAIT: Duration = Duration::from_secs(8);
+fn draft_wait() -> Duration {
+    scaled(8000)
+}
 /// Turn off the terminal modes an agent may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
@@ -984,7 +1007,7 @@ impl Session {
             if matches!(self.phase, Phase::Waking(_)) {
                 self.check_ready();
             }
-            if last_tick.elapsed() >= TICK {
+            if last_tick.elapsed() >= tick() {
                 last_tick = Instant::now();
                 self.tick();
             }
@@ -1334,7 +1357,7 @@ impl Session {
         let Some(leader) = self.child().map(|c| c.leader) else { return 128 + sig as i32 };
         self.reveal();
         let _ = kill(leader, sig);
-        let deadline = Instant::now() + KILL_GRACE;
+        let deadline = Instant::now() + kill_grace();
         while Instant::now() < deadline {
             // Pass the agent's cleanup output through so it can restore the terminal.
             self.pump_output();
@@ -1444,7 +1467,7 @@ impl Session {
         let blocked = w.child.cb().status.blocked();
         if blocked {
             // Time spent answering it doesn't count against the timeout.
-            w.deadline = w.deadline.max(Instant::now() + Duration::from_secs(10));
+            w.deadline = w.deadline.max(Instant::now() + scaled(10_000));
         }
         if blocked != w.blocked {
             w.blocked = blocked;
@@ -1454,7 +1477,7 @@ impl Session {
         }
         // Ready and waiting for the draft to go back is not timing out.
         let timed_out = Instant::now() >= w.deadline && w.ready_since.is_none();
-        let reveal = blocked || elapsed >= REVEAL_AFTER;
+        let reveal = blocked || elapsed >= reveal_after();
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
         let w = match &self.phase {
@@ -1485,7 +1508,7 @@ impl Session {
                     _ => return,
                 };
                 match self.draft_restored() {
-                    None if since.elapsed() < DRAFT_WAIT => return,
+                    None if since.elapsed() < draft_wait() => return,
                     Some(true) => log("draft put back"),
                     _ => {
                         // The mod or extension couldn't: paste it, newlines as
@@ -1509,11 +1532,16 @@ impl Session {
         // (another conversation, a screen it doesn't report): it is awake, and
         // its own reports take over. Held keys are never typed into it.
         // A wrapped program that came up reporting another command (or none)
-        // is not where the keys were typed for: no use waiting.
+        // is not where the keys were typed for: show it, and don't wait the
+        // whole timeout. Until then an exit is still a failed wake, which
+        // keeps the keys and the command they were for.
         let elsewhere = self.kind == Agent::Other
-            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w))
-            && self.last_output.elapsed() >= Duration::from_secs(1); // and settled: not about to exit
-        if (timed_out || elsewhere) && !blocked {
+            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
+        if elsewhere && let Phase::Waking(w) = &mut self.phase {
+            w.deadline = w.deadline.min(Instant::now() + scaled(3000));
+            self.reveal();
+        }
+        if timed_out && !blocked {
             self.finish_waking(false, None);
         }
     }
@@ -1589,7 +1617,7 @@ impl Session {
                 return;
             }
             Phase::Stopping { child, since, .. } => {
-                if since.elapsed() >= KILL_GRACE {
+                if since.elapsed() >= kill_grace() {
                     // The agent runs in its own process group under the leader.
                     if let Some(agent) = child.agent {
                         let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
@@ -1654,7 +1682,7 @@ impl Session {
             return;
         }
         // Wait for a pause in the agent's output, but not forever.
-        let due = *self.outer_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+        let due = *self.outer_due.get_or_insert_with(|| Instant::now() + scaled(5000));
         if self.last_output.elapsed() < Duration::from_millis(200) && Instant::now() < due {
             return;
         }
@@ -1774,7 +1802,7 @@ impl Session {
         }
         let Phase::Awake(c) = &self.phase else { return Some("not awake".into()) };
         // Keys just typed, or still queued, may not be in the agent's report yet.
-        if c.buffered() > 0 || now() - self.last_key < RECENT_INPUT_SECS {
+        if c.buffered() > 0 || now() - self.last_key < recent_input_secs() {
             return Some("typing".into());
         }
         let Some(agent) = c.agent else {
@@ -2240,7 +2268,7 @@ impl Session {
                 self.phase = Phase::Waking(Waking {
                     child,
                     since: Instant::now(),
-                    deadline: Instant::now() + READY_TIMEOUT,
+                    deadline: Instant::now() + ready_timeout(),
                     ready_since: None,
                     checked_at: None,
                     starts_before,
