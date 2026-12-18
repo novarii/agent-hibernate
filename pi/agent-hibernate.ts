@@ -106,6 +106,12 @@ function write() {
   }
 }
 
+/** pi did something: note when, and report. */
+function activity() {
+  state.last_event = now();
+  write();
+}
+
 function text(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -230,19 +236,16 @@ export default function (pi: any) {
   });
   pi.on("input", (e: any) => {
     if (e?.source !== "extension") state.last_submit = now();
-    state.last_event = now();
-    write();
+    activity();
   });
   pi.on("agent_start", () => {
     state.busy = true;
-    state.last_event = now();
-    write();
+    activity();
   });
   pi.on("agent_settled", (_e: any, ctx: any) => {
     state.busy = false;
-    state.last_event = now();
     fromContext(ctx);
-    write();
+    activity();
   });
   pi.on("tool_execution_start", (e: any) => {
     running.tools.set(String(e?.toolCallId), String(e?.toolName ?? "call"));
@@ -250,21 +253,18 @@ export default function (pi: any) {
   });
   pi.on("tool_execution_end", (e: any) => {
     running.tools.delete(String(e?.toolCallId));
-    state.last_event = now();
-    write();
+    activity();
   });
   pi.on("user_bash", (e: any) => {
     running.bash.push({ at: Date.now(), command: String(e?.command ?? "").slice(0, 40) });
-    state.last_event = now();
-    write();
+    activity();
   });
   pi.events?.on?.(JOBS_CHANNEL, (data: any) => {
     const t = data?.task;
     if (!t?.task_id) return;
     if (t.status === "running") running.jobs.set(String(t.task_id), String(t.label ?? t.task_id).slice(0, 40));
     else running.jobs.delete(String(t.task_id));
-    state.last_event = now();
-    write();
+    activity();
   });
   pi.on("ui_prompt_start", () => {
     state.dialogs += 1;
@@ -280,8 +280,7 @@ export default function (pi: any) {
   });
   const compacted = () => {
     state.compacting = false;
-    state.last_event = now();
-    write();
+    activity();
   };
   pi.on("session_compact", compacted);
   pi.on("session_compact_failed", compacted);
