@@ -20,6 +20,7 @@ mod proto;
 mod retry;
 mod session;
 mod state;
+mod term;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
