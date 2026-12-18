@@ -58,25 +58,18 @@ fn scaled(ms: u64) -> Duration {
     Duration::from_secs_f64(ms as f64 / 1000.0 * scale())
 }
 
-fn tick() -> Duration {
-    scaled(1000)
-}
+/// Ticks, and the waits below in ms of real time, all run on the scaled clock.
+const TICK_MS: u64 = 1000;
 /// How often to check a resuming agent while it starts.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// Output must be quiet this long before a resumed agent counts as ready.
 const READY_QUIET: Duration = Duration::from_millis(150);
 /// Show the agent even though it isn't ready yet, in case it waits on
 /// something it doesn't report.
-fn reveal_after() -> Duration {
-    scaled(8000)
-}
+const REVEAL_AFTER_MS: u64 = 8000;
 /// Stop holding keys for a resumed agent that isn't ready by then.
-fn ready_timeout() -> Duration {
-    scaled(30_000)
-}
-fn kill_grace() -> Duration {
-    scaled(15_000)
-}
+const READY_TIMEOUT_MS: u64 = 30_000;
+const KILL_GRACE_MS: u64 = 15_000;
 /// Keys typed this recently always keep a session awake: the agent's own
 /// report may not have caught up with them.
 fn recent_input_secs() -> f64 {
@@ -91,9 +84,7 @@ const SIDECAR_FRESH: f64 = 30.0;
 /// Stop reading the terminal while this much waits for the agent.
 const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
-fn draft_wait() -> Duration {
-    scaled(8000)
-}
+const DRAFT_WAIT_MS: u64 = 8000;
 /// Turn off the terminal modes an agent may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
@@ -121,10 +112,10 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         }
         let n = match rest[1] {
             b'[' => {
-                let Some(end) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                let Some(n) = csi_len(rest) else {
                     return (replies, keys, rest.to_vec());
                 };
-                let (params, fin) = (&rest[2..2 + end], rest[2 + end]);
+                let (params, fin) = (&rest[2..n - 1], rest[n - 1]);
                 let reply = rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O")
                     || params.first().is_some_and(|b| *b == b'?' || *b == b'>')
                     // Cursor position (CSI row;col R) and status (CSI 0 n);
@@ -133,22 +124,16 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                     || (fin == b'R' && !is_modified_f3(params))
                     || (fin == b'n' && !params.is_empty());
                 if !reply {
-                    keys.extend_from_slice(&rest[..3 + end]);
-                    i += 3 + end;
+                    keys.extend_from_slice(&rest[..n]);
+                    i += n;
                     continue;
                 }
-                3 + end
+                n
             }
-            b']' | b'P' | b'_' => {
-                let mut j = 2;
-                while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
-                    j += 1;
-                }
-                if j >= rest.len() || (rest[j] == 0x1b && j + 1 >= rest.len()) {
-                    return (replies, keys, rest.to_vec());
-                }
-                if rest[j] == 0x07 { j + 1 } else { j + 2 }
-            }
+            b']' | b'P' | b'_' => match string_len(rest) {
+                Some((_, n)) => n,
+                None => return (replies, keys, rest.to_vec()),
+            },
             _ => {
                 keys.push(rest[0]);
                 i += 1;
@@ -159,6 +144,22 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         i += n;
     }
     (replies, keys, vec![])
+}
+
+/// The length of the CSI sequence at the start of `rest` (`ESC [`), to its
+/// final byte; `None` while it is cut off.
+fn csi_len(rest: &[u8]) -> Option<usize> {
+    rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)).map(|end| 3 + end)
+}
+
+/// The OSC/DCS/APC string at the start of `rest`: where its body ends, and
+/// its length with the terminator (BEL or ST); `None` while it is cut off.
+fn string_len(rest: &[u8]) -> Option<(usize, usize)> {
+    let mut j = 2;
+    while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
+        j += 1;
+    }
+    (j < rest.len()).then(|| (j, if rest[j] == 0x07 { j + 1 } else { j + 2 }))
 }
 
 /// `CSI 1;<mod> R` with a modifier of 2 to 16 is F3 with Shift, Ctrl or Alt;
@@ -209,25 +210,20 @@ fn strip_queries(data: &[u8]) -> Vec<u8> {
     let mut i = 0;
     while i < data.len() {
         let rest = &data[i..];
-        if rest.starts_with(b"\x1b[") {
-            if let Some(end) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)) {
-                let (params, fin) = (&rest[2..2 + end], rest[2 + end]);
-                let query = matches!(fin, b'c' | b'n') || (fin == b'u' && params == b"?") || (fin == b'p' && params.ends_with(b"$"));
-                if query {
-                    i += 3 + end;
-                    continue;
-                }
-            }
-        } else if rest.starts_with(b"\x1b]") {
-            let mut j = 2;
-            while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
-                j += 1;
-            }
-            let body = &rest[2..j.min(rest.len())];
-            if j < rest.len() && body.ends_with(b"?") {
-                i += if rest[j] == 0x07 { j + 1 } else { j + 2 };
+        if rest.starts_with(b"\x1b[")
+            && let Some(n) = csi_len(rest)
+        {
+            let (params, fin) = (&rest[2..n - 1], rest[n - 1]);
+            if matches!(fin, b'c' | b'n') || (fin == b'u' && params == b"?") || (fin == b'p' && params.ends_with(b"$")) {
+                i += n;
                 continue;
             }
+        } else if rest.starts_with(b"\x1b]")
+            && let Some((body_end, n)) = string_len(rest)
+            && rest[2..body_end].ends_with(b"?")
+        {
+            i += n;
+            continue;
         }
         out.push(rest[0]);
         i += 1;
@@ -383,6 +379,15 @@ impl Child {
             self.agent = child_of(self.leader);
         }
         self.agent
+    }
+
+    /// Note that a Claude's registry entry exists (see `claude_session_id`).
+    fn note_registry(&mut self) {
+        if !self.registry_seen
+            && let Some(p) = self.agent
+        {
+            self.registry_seen = crate::state::claude_registry(p.as_raw() as u32).is_some();
+        }
     }
 
     /// The visible screen as plain text.
@@ -877,20 +882,21 @@ impl Session {
             Agent::Pi | Agent::Other => cmd.env(proto::TOKEN_ENV, cb.resume.token()),
             Agent::Claude | Agent::Agy => cmd.env_remove(proto::TOKEN_ENV),
         };
-        if self.kind == Agent::Claude {
-            // The mod puts a draft back only into the conversation it came from.
+        // The Claude mod and pi extension put a draft back only into the
+        // conversation it came from.
+        let expect = match self.kind {
+            Agent::Claude => Some(draft::SESSION_ENV),
+            Agent::Pi => Some(pi::EXPECT_ENV),
+            Agent::Agy | Agent::Other => None,
+        };
+        if let Some(var) = expect {
             match &self.status.session_id {
-                Some(id) if waking => cmd.env(draft::SESSION_ENV, id),
-                _ => cmd.env_remove(draft::SESSION_ENV),
+                Some(id) if waking => cmd.env(var, id),
+                _ => cmd.env_remove(var),
             };
         }
         if self.kind == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
-            // The draft is only for the session it came from.
-            match &self.status.session_id {
-                Some(id) if waking => cmd.env(pi::EXPECT_ENV, id),
-                _ => cmd.env_remove(pi::EXPECT_ENV),
-            };
         }
         if self.kind == Agent::Agy {
             // Report state on our terminal without probing the outer one.
@@ -1061,7 +1067,7 @@ impl Session {
             if matches!(self.phase, Phase::Waking(_)) {
                 self.check_ready();
             }
-            if last_tick.elapsed() >= tick() {
+            if last_tick.elapsed() >= scaled(TICK_MS) {
                 last_tick = Instant::now();
                 self.tick();
             }
@@ -1334,23 +1340,17 @@ impl Session {
                 // Exited before it was ready: the resume failed (a flag it
                 // rejects, a conversation it can't open, a crash). Stay asleep
                 // with what was typed, show why, and let a key try again.
-                let failed = w.failed + 1;
-                log(&format!("resume exited with {code} before it was ready (attempt {failed})"));
-                self.phase = Phase::Asleep(Asleep::new(w.held, failed));
-                self.status.asleep = true;
-                self.draw_sleep_screen();
-                if w.revealed {
-                    herdr::mark_asleep(&self.name);
-                }
+                log(&format!("resume exited with {code} before it was ready (attempt {})", w.failed + 1));
                 let shown = if w.revealed { w.child.screen_text() } else { String::from_utf8_lossy(&w.output).into_owned() };
-                let why = shown;
-                let why: Vec<String> = strip_escapes(&why).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
-                let mut msg = format!("\r\n  the resume exited ({code}) before it was ready");
+                let why: Vec<String> = strip_escapes(&shown).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
+                let mut msg = format!("the resume exited ({code}) before it was ready");
                 for l in why.iter().rev().take(4).rev() {
                     msg.push_str(&format!("\r\n  │ {}", l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()));
                 }
-                msg.push_str("\r\n  press a key to try again, Ctrl+C twice to quit\r\n");
-                out(msg.as_bytes());
+                self.wake_failed(w.held, w.failed, &msg);
+                if w.revealed {
+                    herdr::mark_asleep(&self.name);
+                }
                 self.status.save();
                 None
             }
@@ -1429,7 +1429,7 @@ impl Session {
         let Some(leader) = self.child().map(|c| c.leader) else { return 128 + sig as i32 };
         self.reveal();
         let _ = kill(leader, sig);
-        let deadline = Instant::now() + kill_grace();
+        let deadline = Instant::now() + scaled(KILL_GRACE_MS);
         while Instant::now() < deadline {
             // Pass the agent's cleanup output through so it can restore the terminal.
             self.pump_output();
@@ -1487,15 +1487,6 @@ impl Session {
         }
     }
 
-    /// Note that a Claude's registry entry exists (see `claude_session_id`).
-    fn note_registry(c: &mut Child) {
-        if !c.registry_seen
-            && let Some(p) = c.agent
-        {
-            c.registry_seen = crate::state::claude_registry(p.as_raw() as u32).is_some();
-        }
-    }
-
     /// The resumed agent is on the conversation it was asked to resume, at
     /// its prompt. Its status report says it's at rest; this is the rest.
     fn at_resumed_prompt(&self, w: &Waking) -> bool {
@@ -1548,29 +1539,18 @@ impl Session {
             }
         }
         let timed_out = Instant::now() >= w.deadline;
-        let reveal = blocked || elapsed >= reveal_after();
+        let reveal = blocked || elapsed >= scaled(REVEAL_AFTER_MS);
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
-        let w = match &self.phase {
-            Phase::Waking(w) => w,
-            _ => return,
-        };
-        let status = &w.child.cb().status;
+        let resting = w.child.cb().status.resting();
         // The per-agent check reads files or lists processes: not every poll.
-        let checked = w.checked_at.is_some_and(|t| t.elapsed() < Duration::from_millis(200));
-        let ready = quiet && status.resting() && !blocked && !checked && self.at_resumed_prompt(w);
-        if quiet
-            && status.resting()
-            && !blocked
-            && !checked
-            && let Phase::Waking(w) = &mut self.phase
-        {
+        let check = quiet && resting && !blocked && w.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        if check {
             w.checked_at = Some(Instant::now());
         }
-        let Phase::Waking(w) = &self.phase else { return };
-        let status = &w.child.cb().status;
+        let ready = check && matches!(&self.phase, Phase::Waking(w) if self.at_resumed_prompt(w));
         if crate::state::env("DEBUG_WAKE").is_some() {
-            log(&format!("check_ready {:.1}s quiet={quiet} resting={} blocked={blocked} ready={ready}", elapsed.as_secs_f64(), status.resting()));
+            log(&format!("check_ready {:.1}s quiet={quiet} resting={resting} blocked={blocked} ready={ready}", elapsed.as_secs_f64()));
         }
         if ready {
             let mut paste = None;
@@ -1581,13 +1561,13 @@ impl Session {
                     Phase::Waking(w) => {
                         let since = *w.ready_since.get_or_insert_with(Instant::now);
                         // Waiting for the draft is not timing out, for as long as that takes.
-                        w.deadline = w.deadline.max(since + draft_wait() + scaled(2000));
+                        w.deadline = w.deadline.max(since + scaled(DRAFT_WAIT_MS + 2000));
                         since
                     }
                     _ => return,
                 };
                 match self.draft_restored() {
-                    None if since.elapsed() < draft_wait() => return,
+                    None if since.elapsed() < scaled(DRAFT_WAIT_MS) => return,
                     Some(true) => log("draft put back"),
                     _ => {
                         // The mod or extension couldn't: paste it, newlines as
@@ -1689,16 +1669,20 @@ impl Session {
         if !matches!(self.phase, Phase::Awake(_)) {
             self.report_outer();
         }
+        let claude = self.kind == Agent::Claude;
+        let note = |c: &mut Child| {
+            c.agent_pid();
+            if claude {
+                c.note_registry();
+            }
+        };
         match &mut self.phase {
             Phase::Waking(w) => {
-                w.child.agent_pid();
-                if self.kind == Agent::Claude {
-                    Self::note_registry(&mut w.child);
-                }
+                note(&mut w.child);
                 return;
             }
             Phase::Stopping { child, since, .. } => {
-                if since.elapsed() >= kill_grace() {
+                if since.elapsed() >= scaled(KILL_GRACE_MS) {
                     // The agent runs in its own process group under the leader.
                     if let Some(agent) = child.agent {
                         let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
@@ -1713,10 +1697,7 @@ impl Session {
             }
             Phase::Gone => return,
             Phase::Awake(c) => {
-                c.agent_pid();
-                if self.kind == Agent::Claude {
-                    Self::note_registry(c);
-                }
+                note(c);
                 self.status.child_pid = c.agent.map(|p| p.as_raw() as u32);
             }
         }
@@ -1801,9 +1782,8 @@ impl Session {
                 let id = self.status.session_id.clone()?;
                 // A worktree session resumes in the worktree, which only the
                 // conversation knows: not reported.
-                let worktree = self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="));
                 let transcript = crate::state::transcript_path(&id)?;
-                if worktree {
+                if self.in_worktree() {
                     return None;
                 }
                 let mode = self.claude_mode(&transcript, &id);
@@ -2137,7 +2117,7 @@ impl Session {
             }
             return;
         }
-        self.draft = if self.cfg.sleep_with_draft { self.last_draft(self.child().map(|c| c.parser.screen())) } else { None };
+        self.draft = self.draft_to_keep();
         match self.kind {
             Agent::Agy => {
                 let id = self.status.session_id.clone().unwrap_or_default();
@@ -2153,7 +2133,7 @@ impl Session {
             Agent::Claude | Agent::Other => {}
         }
         // Nothing to bring it back with: stop here, before the costly part.
-        if !self.resume_plan().is_some_and(|(_, _, _, cwd)| cwd.is_none_or(|d| d.is_dir())) {
+        if !self.can_resume() {
             self.status.held_by = Some("nothing to resume it with".into());
             if forced {
                 self.status.refused = Some((now(), "nothing to resume it with".into()));
@@ -2168,8 +2148,7 @@ impl Session {
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
         self.pump_output();
-        let plan_ok = self.resume_plan().is_some_and(|(_, _, _, cwd)| cwd.is_none_or(|d| d.is_dir()));
-        let why = self.held_by().or_else(|| (!plan_ok).then(|| "nothing to resume it with".to_string()));
+        let why = self.held_by().or_else(|| (!self.can_resume()).then(|| "nothing to resume it with".to_string()));
         if let Some(why) = why {
             log(&format!("sleep called off: {why}"));
             if forced {
@@ -2181,7 +2160,7 @@ impl Session {
             return;
         }
         // The draft as it stands now, after that last look.
-        self.draft = if self.cfg.sleep_with_draft { self.last_draft(self.child().map(|c| c.parser.screen())) } else { None };
+        self.draft = self.draft_to_keep();
         match std::mem::replace(&mut self.phase, Phase::Gone) {
             Phase::Awake(child) => {
                 let _ = kill(child.leader, Signal::SIGTERM);
@@ -2191,6 +2170,16 @@ impl Session {
             }
             other => self.phase = other,
         }
+    }
+
+    /// The draft to sleep with, if sleeping with one is on.
+    fn draft_to_keep(&self) -> Option<String> {
+        self.cfg.sleep_with_draft.then(|| self.last_draft(self.child().map(|c| c.parser.screen()))).flatten()
+    }
+
+    /// There is a command to resume it with, in a directory that exists.
+    fn can_resume(&self) -> bool {
+        self.resume_plan().is_some_and(|(_, _, _, cwd)| cwd.is_none_or(|d| d.is_dir()))
     }
 
     fn draw_sleep_screen(&self) {
@@ -2272,7 +2261,7 @@ impl Session {
                 let mut argv = args::for_resume(&self.args, self.resume_mode.as_deref(), &hooks.added_dirs);
                 argv.push("--resume".into());
                 // Started in a worktree (--worktree): resume there, not in the repo.
-                let worktree = self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="));
+                let worktree = self.in_worktree();
                 let cwd = worktree.then(|| crate::state::transcript_path(&id).and_then(|t| compact::last_cwd(&t))).flatten();
                 argv.push(id);
                 if worktree && cwd.is_none() {
@@ -2326,6 +2315,11 @@ impl Session {
         }
     }
 
+    /// Claude started with `--worktree`: its session lives in the worktree.
+    fn in_worktree(&self) -> bool {
+        self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="))
+    }
+
     /// The program a reported command names. The agent's own name is the
     /// program we started (on PATH it may be a shim leading back to us).
     fn resolve_program(&self, name: &str) -> Option<PathBuf> {
@@ -2348,13 +2342,10 @@ impl Session {
         self.stop_compacting();
         let Some((program, arg0, argv, cwd)) = self.resume_plan() else {
             log("wake: nothing to resume with");
-            self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
-            self.draw_sleep_screen();
-            out(b"\r\n  could not resume: no command to resume it with\r\n  press a key to try again, Ctrl+C twice to quit\r\n");
+            self.wake_failed(held, failed, "could not resume: no command to resume it with");
             return;
         };
         log(&format!("wake with {} held bytes", held.len()));
-        self.stop_compacting();
         self.status.asleep = false;
         self.status.freed_kb = 0;
         let starts_before = self.hooks().session_starts;
@@ -2374,7 +2365,7 @@ impl Session {
                 self.phase = Phase::Waking(Waking {
                     child,
                     since: Instant::now(),
-                    deadline: Instant::now() + ready_timeout(),
+                    deadline: Instant::now() + scaled(READY_TIMEOUT_MS),
                     ready_since: None,
                     checked_at: None,
                     starts_before,
@@ -2389,13 +2380,18 @@ impl Session {
             }
             Err(e) => {
                 log(&format!("resume could not start: {e:#}"));
-                self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
-                self.status.asleep = true;
-                self.draw_sleep_screen();
-                out(format!("\r\n  could not resume: {}\r\n  press a key to try again, Ctrl+C twice to quit\r\n", printable(&format!("{e:#}"))).as_bytes());
+                self.wake_failed(held, failed, &format!("could not resume: {}", printable(&format!("{e:#}"))));
             }
         }
         self.status.save();
+    }
+
+    /// A wake that failed: asleep again with the keys typed for it, saying why.
+    fn wake_failed(&mut self, held: Vec<u8>, failed: u32, why: &str) {
+        self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
+        self.status.asleep = true;
+        self.draw_sleep_screen();
+        out(format!("\r\n  {why}\r\n  press a key to try again, Ctrl+C twice to quit\r\n").as_bytes());
     }
 }
 
