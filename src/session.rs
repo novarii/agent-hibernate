@@ -138,7 +138,7 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 /// The agent's output without its OSC 7501 query, which the wrapper answers.
 fn strip_status_query(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let (q1, q2) = (b"\x1b]7501;?\x1b\\", b"\x1b]7501;?\x07");
-    if !data.windows(10).any(|w| w.starts_with(b"\x1b]7501;?")) {
+    if !data.windows(8).any(|w| w == b"\x1b]7501;?") {
         return std::borrow::Cow::Borrowed(data);
     }
     let mut out = Vec::with_capacity(data.len());
@@ -227,8 +227,6 @@ impl vt100::Callbacks for Cb {
             // Only reports signed with the token are kept: output that merely
             // passes through can't crowd out the agent's own.
             b"7577" if self.resume_reports.len() < 64 && self.resume.verified(&body) => self.resume_reports.push(body),
-            // A new shell prompt ends what was working or blocked.
-            b"133" if body.first() == Some(&b'A') => self.status.prompt_started(),
             _ => {}
         }
     }
@@ -308,6 +306,12 @@ struct Child {
     replay_at: Option<Instant>,
     /// The PTY reported end of file: not polled again.
     eof: bool,
+    /// Claude's SessionStart count before this process started: a hook
+    /// report about it must come after.
+    starts_before: u64,
+    /// When replayed text (not an Enter) last went to the agent: typed for
+    /// its prompt as far as sleep is concerned (epoch seconds).
+    replayed_text_at: f64,
     /// Claude: its session registry entry has been seen; from then on, a
     /// missing entry means the conversation is unknown, not the hook's.
     registry_seen: bool,
@@ -374,6 +378,7 @@ impl Child {
                 let chunk = self.replay.pop_front().unwrap_or_default();
                 self.queue.extend_from_slice(&chunk);
                 self.replay_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+                self.replayed_text_at = now();
                 continue;
             }
             if claude && agents_panel_open(&self.screen_text()) {
@@ -521,6 +526,8 @@ pub struct Session {
     /// Claude's permission mode for the outer report: the transcript's size
     /// when last read, and the mode.
     outer_mode: std::cell::RefCell<(u64, Option<String>)>,
+    /// When a changed outer report goes out even without a pause.
+    outer_due: Option<Instant>,
     quit: bool,
     /// The session ended because the user quit (not a signal).
     user_quit: bool,
@@ -695,6 +702,7 @@ impl Session {
             outer_token,
             outer_sent: None,
             outer_mode: Default::default(),
+            outer_due: None,
             quit: false,
             user_quit: false,
             partial_input: vec![],
@@ -843,6 +851,8 @@ impl Session {
             replay_at: None,
             eof: false,
             registry_seen: false,
+            starts_before: self.hooks().session_starts,
+            replayed_text_at: 0.0,
         })
     }
 
@@ -1018,10 +1028,17 @@ impl Session {
                 continue; // its goodbye; the sleep screen replaces it
             }
             let chunk = &self.buf[..n];
-            child.parser.process(chunk);
-            if chunk.windows(2).any(|w| w == b"\x1bc") {
-                child.parser.callbacks_mut().status.reset(); // a full reset (RIS)
+            // A full reset (RIS) drops every status record, at its place in the
+            // stream: reports after it in the same read stand.
+            let mut start = 0;
+            for i in 1..chunk.len() {
+                if chunk[i - 1] == 0x1b && chunk[i] == b'c' {
+                    child.parser.process(&chunk[start..=i]);
+                    child.parser.callbacks_mut().status.reset();
+                    start = i + 1;
+                }
             }
+            child.parser.process(&chunk[start..]);
             // The status query is ours to answer: an outer terminal that takes
             // OSC 7501 must not answer it too.
             let shown = strip_status_query(chunk);
@@ -1084,8 +1101,10 @@ impl Session {
         let mut all = std::mem::take(&mut self.partial_input);
         all.extend_from_slice(data);
         self.partial_at = None;
-        let (replies, keys, partial) = split_input(&all);
-        if !partial.is_empty() {
+        let (replies, mut keys, partial) = split_input(&all);
+        if partial.len() > 4096 {
+            keys.extend(partial); // not a reply anyone sends: as typed
+        } else if !partial.is_empty() {
             self.partial_input = partial;
             self.partial_at = Some(Instant::now());
         }
@@ -1132,10 +1151,16 @@ impl Session {
                 // dialog it reports before the prompt (login, trust) gets new
                 // keys; held ones (and the draft) wait for the prompt they
                 // were typed for.
-                if w.revealed && (w.blocked || (w.held.is_empty() && !draft_pending)) {
+                // Shown after the reveal with nothing held, it is the user's
+                // to drive (a dialog it doesn't report); keys go to it.
+                let blocked = w.child.cb().status.blocked();
+                if w.revealed && (blocked || (w.held.is_empty() && !draft_pending)) {
                     w.child.queue.extend_from_slice(&keys);
                     w.child.flush();
                     self.last_key = now();
+                    if !blocked {
+                        self.last_prompt_key = self.last_key;
+                    }
                 } else if w.held.len() < QUEUE_LIMIT {
                     w.held.extend_from_slice(&keys);
                     if !w.revealed {
@@ -1224,7 +1249,8 @@ impl Session {
                 if w.revealed {
                     herdr::mark_asleep(&self.name);
                 }
-                let why = String::from_utf8_lossy(&w.output);
+                let shown = if w.revealed { w.child.screen_text() } else { String::from_utf8_lossy(&w.output).into_owned() };
+                let why = shown;
                 let why: Vec<String> = strip_escapes(&why).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
                 let mut msg = format!("\r\n  the resume exited ({code}) before it was ready");
                 for l in why.iter().rev().take(4).rev() {
@@ -1265,12 +1291,17 @@ impl Session {
             }
         }
         self.phase = Phase::Asleep(asleep);
+        if !keys.is_empty() || wake {
+            self.status.save();
+            self.wake(keys); // straight back: no sleep screen, no 💤 label
+            if self.asleep() {
+                herdr::mark_asleep(&self.name);
+            }
+            return;
+        }
         self.draw_sleep_screen();
         herdr::mark_asleep(&self.name);
         self.status.save();
-        if !keys.is_empty() || wake {
-            self.wake(keys);
-        }
     }
 
     /// The agent handled Ctrl+Z and stopped, so the PTY leader stopped. Stop
@@ -1421,7 +1452,8 @@ impl Session {
                 log(&format!("revealed after {:.2}s: {}", elapsed.as_secs_f64(), w.child.cb().status.held_by(&self.name).unwrap_or_default()));
             }
         }
-        let timed_out = Instant::now() >= w.deadline;
+        // Ready and waiting for the draft to go back is not timing out.
+        let timed_out = Instant::now() >= w.deadline && w.ready_since.is_none();
         let reveal = blocked || elapsed >= REVEAL_AFTER;
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
@@ -1479,7 +1511,8 @@ impl Session {
         // A wrapped program that came up reporting another command (or none)
         // is not where the keys were typed for: no use waiting.
         let elsewhere = self.kind == Agent::Other
-            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w));
+            && matches!(&self.phase, Phase::Waking(w) if w.child.cb().resume.reported && !self.at_resumed_prompt(w))
+            && self.last_output.elapsed() >= Duration::from_secs(1); // and settled: not about to exit
         if (timed_out || elsewhere) && !blocked {
             self.finish_waking(false, None);
         }
@@ -1612,13 +1645,20 @@ impl Session {
     /// changed. Between the agent's writes, never inside an escape sequence
     /// it is in the middle of.
     fn report_outer(&mut self) {
-        if self.outer_token.is_none() || self.last_output.elapsed() < Duration::from_millis(200) {
+        if self.outer_token.is_none() {
             return;
         }
         let want = self.outer_command();
         if want == self.outer_sent {
+            self.outer_due = None;
             return;
         }
+        // Wait for a pause in the agent's output, but not forever.
+        let due = *self.outer_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+        if self.last_output.elapsed() < Duration::from_millis(200) && Instant::now() < due {
+            return;
+        }
+        self.outer_due = None;
         if let Some(token) = &self.outer_token {
             out(&outer_report(token, self.me, want.as_ref()));
         }
@@ -1634,13 +1674,13 @@ impl Session {
             Agent::Other => {
                 // Back under the wrapper: `agent-hibernate wrap -- <command>`.
                 let r = self.resume.as_ref()?;
-                let mut argv = vec![self.exe.clone(), "wrap".into(), "--".into()];
+                argv = vec![self.exe.clone(), "wrap".into(), "--".into()];
                 argv.extend(r.argv.iter().cloned());
-                return Some(proto::Resume { argv, cwd: r.cwd.clone(), pid: self.me });
+                cwd = r.cwd.clone().or(cwd);
             }
             Agent::Pi => {
                 let r = self.resume.as_ref()?;
-                argv.extend(pi::resume_args(&self.args));
+                argv.extend(pi::without_dirs(&pi::resume_args(&self.args)));
                 let session = pi::session_args(&r.argv, &argv)?;
                 argv.extend(session);
                 cwd = r.cwd.clone().or(cwd);
@@ -1660,7 +1700,11 @@ impl Session {
             }
             Agent::Agy => {
                 let id = self.status.session_id.clone()?;
-                let mode = self.child().and_then(|c| agy::mode(c.parser.screen()));
+                // Awake, the mode on screen; otherwise the one it slept in.
+                let mode = match &self.phase {
+                    Phase::Awake(c) => agy::mode(c.parser.screen()),
+                    _ => self.agy_resume.as_ref().and_then(|(_, m)| m.clone()),
+                };
                 argv.extend(agy::resume_args(&self.args, mode.as_deref()));
                 argv.push(format!("--conversation={id}"));
             }
@@ -1767,7 +1811,7 @@ impl Session {
                     Some(format!("{} has not reported how to resume it (OSC 7577)", self.name))
                 } else if self.resume_plan().is_none() {
                     Some("its resume command can't be run".into())
-                } else if self.last_prompt_key > c.cb().status.worked_at {
+                } else if self.last_prompt_key.max(c.replayed_text_at) > c.cb().status.worked_at || !c.replay.is_empty() {
                     // Only a turn it started after the last key says the
                     // prompt was sent; otherwise text may sit in it unsent.
                     Some("typed since its last turn".into())
@@ -1783,8 +1827,9 @@ impl Session {
             return Some("--settings passed; cannot track timers".into());
         }
         let hooks = self.hooks();
-        // The hooks report timers and compaction; without them those can't be seen.
-        if hooks.session_starts == 0 {
+        // The hooks report timers and compaction; without them those can't be
+        // seen. A report must be this process's, not the one before.
+        if hooks.session_starts <= c.starts_before {
             return Some("hooks not reporting".into());
         }
         let Some(id) = Self::claude_session_id(c, &hooks) else {
@@ -1990,11 +2035,16 @@ impl Session {
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
         self.pump_output();
-        let why = self.held_by().or_else(|| self.resume_plan().is_none().then(|| "nothing to resume it with".to_string()));
+        let plan_ok = self.resume_plan().is_some_and(|(_, _, _, cwd)| cwd.is_none_or(|d| d.is_dir()));
+        let why = self.held_by().or_else(|| (!plan_ok).then(|| "nothing to resume it with".to_string()));
         if let Some(why) = why {
             log(&format!("sleep called off: {why}"));
+            if forced {
+                self.status.refused = Some((now(), why.clone()));
+            }
             self.status.held_by = Some(why);
             self.draft = None;
+            self.status.save();
             return;
         }
         // The draft as it stands now, after that last look.
@@ -2098,7 +2148,8 @@ impl Session {
             Agent::Pi => {
                 // The user's flags as before; the session from pi's own report
                 // (it follows /new, /resume and forks), else from the extension.
-                let mut argv = pi::resume_args(&self.args);
+                let flags = pi::resume_args(&self.args);
+                let mut argv = flags.clone();
                 // From the extension's view: as pi does, not when flags typed in
                 // one directory (relative paths) would run in another.
                 let fallback = self
@@ -2107,8 +2158,12 @@ impl Session {
                     .filter(|(_, c)| argv.is_empty() || *c == self.cwd)
                     .map(|(f, c)| (vec!["--session".to_string(), f.clone()], Some(c.clone())));
                 let reported = self.resume.as_ref().and_then(|r| {
-                    let session = pi::session_args(&r.argv, &argv)?;
-                    Some((session, r.cwd.clone().or_else(|| fallback.as_ref().and_then(|f| f.1.clone()))))
+                    let cwd = r.cwd.clone().or_else(|| fallback.as_ref().and_then(|f| f.1.clone()));
+                    // Flags typed here, run in another directory: as pi does, no.
+                    if !flags.is_empty() && cwd.as_ref().is_some_and(|c| *c != self.cwd) {
+                        return None;
+                    }
+                    Some((pi::session_args(&r.argv, &pi::without_dirs(&flags))?, cwd))
                 });
                 // A pi that reports and then clears its command (a session it
                 // can't resume) isn't resumed from the extension's view either.
@@ -2116,6 +2171,9 @@ impl Session {
                     return None;
                 }
                 let (session, cwd) = reported.or(fallback)?;
+                if self.resume.is_some() {
+                    argv = pi::without_dirs(&argv);
+                }
                 argv.extend(session);
                 Some((self.real.clone(), self.name.clone(), argv, cwd))
             }
@@ -2137,7 +2195,10 @@ impl Session {
     /// program we started (on PATH it may be a shim leading back to us).
     fn resolve_program(&self, name: &str) -> Option<PathBuf> {
         if name.starts_with('/') {
-            return Some(PathBuf::from(name)); // exactly what it named
+            // Exactly what it named, if that can run.
+            use std::os::unix::fs::PermissionsExt;
+            let p = PathBuf::from(name);
+            return p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(p);
         }
         if name == self.name {
             return Some(self.real.clone());
@@ -2150,6 +2211,7 @@ impl Session {
             Phase::Asleep(a) => a.failed,
             _ => return,
         };
+        self.stop_compacting();
         let Some((program, arg0, argv, cwd)) = self.resume_plan() else {
             log("wake: nothing to resume with");
             self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
@@ -2172,7 +2234,7 @@ impl Session {
                 let _ = std::fs::remove_file(draft::in_path(self.me));
             }
         }
-        log(&format!("resume with {program:?} {argv:?}"));
+        log(&format!("resume with {program:?} {}", if has_secret(&argv) { "(arguments withheld)".to_string() } else { format!("{argv:?}") }));
         match self.spawn(&program, &arg0, &argv, cwd.as_deref(), true) {
             Ok(child) => {
                 self.phase = Phase::Waking(Waking {

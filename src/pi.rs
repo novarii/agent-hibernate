@@ -135,17 +135,59 @@ pub fn session_args(reported: &[String], have: &[String]) -> Option<Vec<String>>
     Some(out)
 }
 
-/// The value of `flag` in a command: `--flag v` or `--flag=v`, the last one.
+/// The value of `flag` in a command, read the way pi's parser reads it: a
+/// flag's value (`--system-prompt "--session=x"`) is never a flag itself.
 fn reported_value(argv: &[String], flag: &str) -> Option<String> {
     let mut found = None;
-    for (i, a) in argv.iter().enumerate() {
-        if a == flag {
-            found = argv.get(i + 1).cloned();
-        } else if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
-            found = Some(v.to_string());
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if let Some((name, v)) = a.split_once('=').filter(|(n, _)| n.starts_with("--")) {
+            if name == flag {
+                found = Some(v.to_string());
+            }
+            continue;
+        }
+        let next = argv.get(i);
+        let takes = if VALUE_FLAGS.contains(&a) {
+            next.is_some()
+        } else if OPTIONAL_VALUE_FLAGS.contains(&a) {
+            next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
+        } else if BOOL_FLAGS.contains(&a) || !a.starts_with("--") {
+            false
+        } else {
+            next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
+        };
+        if takes {
+            if a == flag {
+                found = next.cloned();
+            }
+            i += 1;
         }
     }
     found
+}
+
+/// The user's flags without the session and agent directories: when pi
+/// reports its command, its own say where the session is.
+pub fn without_dirs(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let name = a.split_once('=').map_or(a, |(n, _)| n);
+        if matches!(name, "--session-dir" | "--agent-dir") {
+            i += if a.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// Whether pi's reported command opens the session its extension shows:
@@ -305,6 +347,10 @@ mod tests {
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/s"])), Some(v(&["--session", "abc"])));
         // The reported directory wins over another the user gave.
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/old"])), Some(v(&["--session-dir", "/s", "--session", "abc"])));
+        assert_eq!(without_dirs(&v(&["--session-dir", "/old", "-e", "x", "--agent-dir=/a"])), v(&["-e", "x"]));
+        // A flag's value is not a flag.
+        let tricky = v(&["pi", "--session", "abc", "--system-prompt", "--session=other"]);
+        assert!(same_session(&tricky, Some("abc"), None));
         assert!(same_session(&rep, Some("abc"), None) && !same_session(&rep, Some("xyz"), Some("/f")));
         assert_eq!(resume_args(&v(&["--session=old", "--model=x", "--tools=a,b", "fix"])), v(&["--tools=a,b"]));
         assert_eq!(resume_args(&v(&["--api-key=k", "--model", "m"])), v(&["--api-key=k", "--model", "m"]));

@@ -200,6 +200,39 @@ def typing_without_enter_holds_wrapped():
     r.stop()
 
 
+def half_typed_after_wake_holds():
+    # Woken with a submitted line and a half-typed one: the turn for the first
+    # must not count as sending the second.
+    r = Run()
+    r.wait_for(asleep, 15, "sleep")
+    r.send("first\rhalf typed", 0.1)
+    r.wait_for(awake, 10, "wake")
+    r.pump(9)
+    s = r.status()
+    assert not s["asleep"] and "typed since" in (s.get("held_by") or ""), s
+    assert r.texts() == ["first"], r.entries()
+    r.stop()
+
+
+def clear_then_fail_keeps_retry():
+    # A resumed agent clears its command and exits: still asleep, keys kept,
+    # and the next try uses the original command.
+    flag = os.path.join(TMP, "clear-fail")
+    r = Run({"FAKE_CLEAR_THEN_FAIL": flag})
+    r.wait_for(asleep, 15, "sleep")
+    sid = r.session()
+    open(flag, "w").close()
+    r.send("kept\r", 3)
+    s = r.status()
+    assert s and s["asleep"], s
+    os.remove(flag)
+    r.send(" ", 0.1)
+    r.wait_for(awake, 10, "wake on retry")
+    r.pump(2)
+    assert [(e[0], e[2]) for e in r.entries()] == [(sid, "kept")], r.entries()
+    r.stop()
+
+
 def replies_dont_wake():
     r = Run()
     r.wait_for(asleep, 15, "sleep")
@@ -249,7 +282,8 @@ def forged_resume_is_ignored():
 
 SCENARIOS = [sleeps_and_wakes_with_keys, working_holds_it_awake, blocked_holds_it_awake, no_reports_no_sleep,
              failed_resume_keeps_keys, keys_while_stopping_are_kept, replay_stops_at_a_dialog,
-             wrapped_resume_clears, typing_without_enter_holds_wrapped, replies_dont_wake,
+             wrapped_resume_clears, typing_without_enter_holds_wrapped, half_typed_after_wake_holds,
+             clear_then_fail_keeps_retry, replies_dont_wake,
              reports_to_the_outer_terminal, forged_resume_is_ignored]
 
 if __name__ == "__main__":

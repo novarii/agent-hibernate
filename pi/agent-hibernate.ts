@@ -168,7 +168,10 @@ export default function (pi: any) {
       readEditor(ctx);
       settleBash(ctx);
       state.pending = ctx.hasPendingMessages();
-      if (ctx.isIdle() === false) state.busy = true;
+      // Busy runs from agent_start to agent_settled; a poll only catches a
+      // run whose start was missed, and never during compaction, which is
+      // reported on its own.
+      if (ctx.isIdle() === false && !state.compacting) state.busy = true;
     } catch {
       return; // stale context during a session switch
     }

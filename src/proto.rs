@@ -92,8 +92,8 @@ pub struct Statuses {
     serial: u64,
     /// Any report was ever applied: the agent speaks the protocol.
     seen: bool,
-    /// When the records last changed, and when one last went to `working`
-    /// or `blocked` (epoch seconds).
+    /// When the records last changed, and when the root record last left
+    /// rest for `working` or `blocked`: a turn starting (epoch seconds).
     pub changed_at: f64,
     pub worked_at: f64,
 }
@@ -121,7 +121,8 @@ fn decode_text(v: &str) -> Option<String> {
 impl Statuses {
     /// Apply the body of one sequence (what follows `7501;`).
     pub fn apply(&mut self, body: &[u8]) -> StatusEvent {
-        if body.len() + 8 > MAX_STATUS {
+        // The whole sequence: `ESC ] 7501 ;`, the body, `ESC \`.
+        if body.len() + 9 > MAX_STATUS {
             return StatusEvent::Ignored;
         }
         let Ok(body) = std::str::from_utf8(body) else { return StatusEvent::Ignored };
@@ -135,6 +136,17 @@ impl Statuses {
             let (k, v) = (k.trim(), v.trim());
             if k == "id" {
                 id = Some(v); // checked below: a bad id never falls back to the root
+            }
+            // A key or value past its limit discards the report.
+            let limit = match k {
+                "msg" => 2732,
+                "title" => 256,
+                "app" => 32,
+                "id" => MAX_ID,
+                _ => 128,
+            };
+            if k.len() > 16 || v.len() > limit {
+                return StatusEvent::Ignored;
             }
             // A malformed pair is skipped; the rest still counts.
             if k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase()) || !valid_value(v) {
@@ -152,9 +164,9 @@ impl Statuses {
             None => Some(String::new()),
             Some(v) => decode_text(v),
         };
-        // Bad base64 or a control character discards the whole report.
-        let Some(msg) = text("msg") else { return StatusEvent::Ignored };
-        if text("title").is_none() {
+        // Bad base64, a control character or too long discards the whole report.
+        let Some(msg) = text("msg").filter(|m| m.len() <= 2048) else { return StatusEvent::Ignored };
+        if text("title").is_none_or(|t| t.len() > 192) {
             return StatusEvent::Ignored;
         }
         let changed = if state == "clear" {
@@ -172,16 +184,18 @@ impl Statuses {
                 Some(k @ ("permission" | "question" | "auth")) if state == State::Blocked => k.to_string(),
                 _ => String::new(),
             };
-            // Working, or stopped to ask: either way it acted on what was sent.
-            if matches!(state, State::Working | State::Blocked) {
+            // The root leaving rest: a turn began, so what was typed was sent.
+            // A worker's progress, or a turn that goes on, says nothing of that.
+            if id.is_empty() && !state.resting() && self.root().is_none_or(|r| r.state.resting()) {
                 self.worked_at = crate::state::now();
             }
             let record = Record { state, kind, msg };
             self.serial += 1;
             let changed = self.records.get(id).is_none_or(|(r, _)| *r != record);
             self.records.insert(id.to_string(), (record, self.serial));
+            // The least recently set goes, the root too: without one, no rest.
             if self.records.len() > MAX_RECORDS
-                && let Some(oldest) = self.records.iter().filter(|(k, _)| !k.is_empty()).min_by_key(|(_, (_, n))| *n).map(|(k, _)| k.clone())
+                && let Some(oldest) = self.records.iter().min_by_key(|(_, (_, n))| *n).map(|(k, _)| k.clone())
             {
                 self.records.remove(&oldest);
             }
@@ -198,11 +212,6 @@ impl Statuses {
     /// A full reset (RIS) removes every record.
     pub fn reset(&mut self) {
         self.records.clear();
-    }
-
-    /// A new shell prompt (OSC 133 A) ends what was working or blocked.
-    pub fn prompt_started(&mut self) {
-        self.records.retain(|_, (r, _)| !matches!(r.state, State::Working | State::Blocked));
     }
 
     pub fn root(&self) -> Option<&Record> {
@@ -356,8 +365,10 @@ impl ResumeState {
         }
         // Verified: an older report can't come back after this one, even if
         // this one is refused.
-        self.last_time.insert(pid, time);
         let owner = owner_ok(pid);
+        if owner {
+            self.last_time.insert(pid, time);
+        }
         let reject = |s: &mut Self, why| {
             // The agent's command changed to one we can't take: it has none.
             if owner {
@@ -464,7 +475,7 @@ mod tests {
         for i in 0..300 {
             st(&mut s, &format!("state=done:id=t{i}"));
         }
-        assert!(s.records.len() <= MAX_RECORDS && s.root().is_some());
+        assert!(s.records.len() <= MAX_RECORDS);
         s.reset();
         assert!(s.root().is_none());
     }
@@ -483,8 +494,10 @@ mod tests {
     fn bad_reports_change_nothing() {
         let mut s = Statuses::default();
         st(&mut s, "state=idle");
+        let long_title = format!("state=idle:title={}", b64(&"x".repeat(200)));
         for bad in ["state=sleeping", "kind=permission", "state=working:id=a//b", "state=working:msg=a", "state=working:msg=Cg==",
-            "state=idle:id=", "state=clear:id=", "state=idle:id=bad!", "state=failed", "state=working:msg=YQ="] {
+            "state=idle:id=", "state=clear:id=", "state=idle:id=bad!", "state=failed", "state=working:msg=YQ=",
+            long_title.as_str(), "state=idle:averyveryverylongkey=1"] {
             assert_eq!(st(&mut s, bad), StatusEvent::Ignored, "{bad}");
         }
         assert!(s.resting());

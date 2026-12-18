@@ -16,6 +16,8 @@ let draft = ''
 let tries = 0
 let restoring = false
 let polling = false
+/** The conversation the draft belongs to. */
+let draftFor: string | undefined
 
 /** Writes the prompt box to `out` on a change, and every few seconds so the
  *  wrapper can tell a report is newer than the last key it passed through.
@@ -33,6 +35,11 @@ async function report($: any, force: boolean) {
 
 /** The prompt box mounts after session.start: try until it takes the draft. */
 async function restore($: any) {
+  // Switched to another conversation meanwhile: not there.
+  if (draft && draftFor && (await $.session.id()) !== draftFor) {
+    draft = ''
+    restored = -1
+  }
   if (!draft) {
     restoring = false
     return
@@ -62,6 +69,7 @@ export const register: Register = on => {
       restored = -1
       await $.env.set('AGENT_HIBERNATE_DRAFT_IN', undefined)
     } else if (from) {
+      draftFor = expect || here
       try {
         draft = JSON.parse(await $.fs.read(from)).text ?? ''
       } catch {

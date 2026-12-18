@@ -82,6 +82,12 @@ try:
     w(f"fake agent, session {session} pid {os.getpid()}\r\n> ")
     clear_file = os.environ.get("FAKE_CLEAR_FILE")
     report_resume(clear=bool("--session" in args and clear_file and os.path.exists(clear_file)))
+    # FAKE_CLEAR_THEN_FAIL: a resumed one that clears its command, then dies.
+    if "--session" in args and os.environ.get("FAKE_CLEAR_THEN_FAIL") and os.path.exists(os.environ["FAKE_CLEAR_THEN_FAIL"]):
+        report_resume(clear=True)
+        time.sleep(0.3)
+        w("fake: broke after clearing\r\n")
+        sys.exit(4)
     status("idle")
     line, busy_until, blocked = "", 0.0, False
     while True:
