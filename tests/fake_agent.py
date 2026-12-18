@@ -27,6 +27,13 @@ def w(s):
     os.write(1, s.encode() if isinstance(s, str) else s)
 
 
+def record(text):
+    """What reached the agent, for the test to read."""
+    if LOG:
+        with open(LOG, "a") as f:
+            f.write(f"{session} {os.getpid()} {text}\n")
+
+
 def b64(s):
     return base64.b64encode(s.encode()).decode()
 
@@ -123,15 +130,11 @@ try:
             if blocked:
                 # The key answers the dialog: logged, so a test sees a misdirected one.
                 blocked = False
-                if LOG:
-                    with open(LOG, "a") as f:
-                        f.write(f"{session} {os.getpid()} answer:{ch!r}\n")
+                record(f"answer:{ch!r}")
                 status("idle")
                 continue
             if ch in "\r\n":
-                if LOG:
-                    with open(LOG, "a") as f:
-                        f.write(f"{session} {os.getpid()} {line}\n")
+                record(line)
                 if line == "quit":
                     w("\r\nbye\r\n")
                     sys.exit(0)
