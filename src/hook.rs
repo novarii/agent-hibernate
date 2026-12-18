@@ -1,4 +1,4 @@
-//! `claude-hibernate hook <state-file>`: run by Claude Code hooks that the
+//! `agent-hibernate hook <state-file>`: run by Claude Code hooks that the
 //! wrapper injects with `--settings`. Records the session id, when a prompt
 //! was last submitted (for draft detection), when Claude last compacted the
 //! conversation (so housekeeping doesn't count as use), directories added

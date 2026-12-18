@@ -1,7 +1,7 @@
 #!/bin/sh
 # Launcher for the herdr plugin's actions and panes.
 #
-# Finds the claude-hibernate binary that `herdr plugin install` built with
+# Finds the agent-hibernate binary that `herdr plugin install` built with
 # `cargo install`, falling back to PATH and to a local build (for `plugin link`).
 # With --pause first, waits for Enter before exiting so a popup stays readable.
 set -u
@@ -14,10 +14,10 @@ fi
 
 bin=""
 for candidate in \
-  "${CLAUDE_HIBERNATE_BIN:-}" \
-  "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/claude-hibernate" \
-  "$(command -v claude-hibernate 2>/dev/null || true)" \
-  "${HERDR_PLUGIN_ROOT:-.}/target/release/claude-hibernate"; do
+  "${AGENT_HIBERNATE_BIN:-}" \
+  "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/agent-hibernate" \
+  "$(command -v agent-hibernate 2>/dev/null || true)" \
+  "${HERDR_PLUGIN_ROOT:-.}/target/release/agent-hibernate"; do
   if [ -n "$candidate" ] && [ -x "$candidate" ]; then
     bin=$candidate
     break
@@ -25,9 +25,9 @@ for candidate in \
 done
 
 if [ -z "$bin" ]; then
-  msg="claude-hibernate binary not found; reinstall the plugin (needs cargo)"
+  msg="agent-hibernate binary not found; reinstall the plugin (needs cargo)"
   echo "$msg" >&2
-  "${HERDR_BIN_PATH:-herdr}" notification show claude-hibernate --body "$msg" >/dev/null 2>&1
+  "${HERDR_BIN_PATH:-herdr}" notification show agent-hibernate --body "$msg" >/dev/null 2>&1
   status=127
 else
   "$bin" "$@"

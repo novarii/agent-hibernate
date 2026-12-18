@@ -1,4 +1,4 @@
-//! `claude-hibernate __pty-leader <claude|pi> [args...]`: the session leader on
+//! `agent-hibernate __pty-leader <claude|pi> [args...]`: the session leader on
 //! the PTY the wrapper owns. It runs claude (or pi) in its own process group so that
 //! group is not orphaned: the kernel discards a self-sent SIGTSTP in an
 //! orphaned group, which would break Claude's Ctrl+Z. When claude stops, the
@@ -28,8 +28,8 @@ pub fn run(real: &str, args: &[String]) -> i32 {
         let _ = signal(Signal::SIGTTOU, SigHandler::SigIgn);
     }
     let mut cmd = Command::new(real);
-    let arg0 = std::env::var("CLAUDE_HIBERNATE_ARG0").unwrap_or_else(|_| "claude".into());
-    cmd.arg0(arg0).args(args).env_remove("CLAUDE_HIBERNATE_ARG0");
+    let arg0 = std::env::var("AGENT_HIBERNATE_ARG0").unwrap_or_else(|_| "claude".into());
+    cmd.arg0(arg0).args(args).env_remove("AGENT_HIBERNATE_ARG0");
     unsafe {
         cmd.pre_exec(|| {
             setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
@@ -41,7 +41,7 @@ pub fn run(real: &str, args: &[String]) -> i32 {
     let child = match crate::retry::spawn(&mut cmd) {
         Ok(c) => Pid::from_raw(c.id() as i32),
         Err(e) => {
-            eprintln!("claude-hibernate: starting {real}: {e}");
+            eprintln!("agent-hibernate: starting {real}: {e}");
             return 127;
         }
     };

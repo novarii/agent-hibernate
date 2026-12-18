@@ -33,13 +33,13 @@ fn hc_label(value: &str) {
 pub fn mark_asleep(agent: &str) {
     hc_label("1");
     if let Some(p) = pane() {
-        herdr(&["pane", "report-metadata", &p, "--source", "claude-hibernate", "--agent", agent, "--state-label", "idle=💤 hibernated"]);
+        herdr(&["pane", "report-metadata", &p, "--source", "agent-hibernate", "--agent", agent, "--state-label", "idle=💤 hibernated"]);
     }
 }
 
 pub fn mark_awake(agent: &str) {
     hc_label("");
     if let Some(p) = pane() {
-        herdr(&["pane", "report-metadata", &p, "--source", "claude-hibernate", "--agent", agent, "--clear-state-labels"]);
+        herdr(&["pane", "report-metadata", &p, "--source", "agent-hibernate", "--agent", agent, "--clear-state-labels"]);
     }
 }

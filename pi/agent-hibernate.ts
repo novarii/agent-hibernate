@@ -1,17 +1,17 @@
-// claude-hibernate's pi extension: reports this pi session's state to the
+// agent-hibernate's pi extension: reports this pi session's state to the
 // wrapper that runs it, so the wrapper knows which session to resume and
 // never puts pi to sleep while it is working or holding something unsent.
 //
 // The wrapper loads it with `-e` and names the state file in
-// CLAUDE_HIBERNATE_PI_STATE. Without that variable it does nothing, so it is
-// harmless when loaded any other way. On a resume CLAUDE_HIBERNATE_DRAFT_IN
+// AGENT_HIBERNATE_PI_STATE. Without that variable it does nothing, so it is
+// harmless when loaded any other way. On a resume AGENT_HIBERNATE_DRAFT_IN
 // names a file with the draft the editor held when pi went to sleep, which
 // it puts back.
 import * as fs from "node:fs";
 
-const STATE = process.env.CLAUDE_HIBERNATE_PI_STATE;
-const DRAFT_IN = process.env.CLAUDE_HIBERNATE_DRAFT_IN;
-delete process.env.CLAUDE_HIBERNATE_DRAFT_IN; // not for pi's own children
+const STATE = process.env.AGENT_HIBERNATE_PI_STATE;
+const DRAFT_IN = process.env.AGENT_HIBERNATE_DRAFT_IN;
+delete process.env.AGENT_HIBERNATE_DRAFT_IN; // not for pi's own children
 
 interface State {
   pid: number;

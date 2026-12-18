@@ -1,9 +1,9 @@
-//! claude-hibernate: free the memory of idle Claude Code (and pi, agy) sessions.
+//! agent-hibernate: free the memory of idle coding agent sessions (Claude Code, pi, agy).
 //!
 //! Invoked through a `claude`, `pi` or `agy` symlink it is the shim: interactive
 //! sessions run under the hibernating wrapper, everything else execs the real
 //! program.
-//! Invoked as `claude-hibernate` it is the management CLI.
+//! Invoked as `agent-hibernate` it is the management CLI.
 
 mod agy;
 mod args;
@@ -24,29 +24,29 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 const USAGE: &str = "\
-claude-hibernate: free the memory of idle Claude Code sessions
+agent-hibernate: free the memory of idle coding agent sessions (Claude Code, pi, agy)
 
 usage:
   claude [args...]                   via the shim: run Claude, hibernate when idle
-  claude-hibernate run [args...]     same, without the shim
+  agent-hibernate run [args...]     same, without the shim
   pi [args...]                       via the `pi` shim: the same for pi sessions
-  claude-hibernate pi [args...]      same, without the shim
+  agent-hibernate pi [args...]      same, without the shim
   agy [args...]                      via the `agy` shim: the same for agy (Antigravity CLI)
-  claude-hibernate agy [args...]     same, without the shim
-  claude-hibernate status [--json|--watch]  wrapped sessions, their state and memory
-  claude-hibernate sleep <pid|id|pane|--current|all>  hibernate now (if nothing holds it awake)
-  claude-hibernate wake <pid|id|pane|--current|all>   resume a hibernated session
-  claude-hibernate migrate [--dry-run|--confirm] [--only PANE...] [--exclude PANE...]
+  agent-hibernate agy [args...]     same, without the shim
+  agent-hibernate status [--json|--watch]  wrapped sessions, their state and memory
+  agent-hibernate sleep <pid|id|pane|--current|all>  hibernate now (if nothing holds it awake)
+  agent-hibernate wake <pid|id|pane|--current|all>   resume a hibernated session
+  agent-hibernate migrate [--dry-run|--confirm] [--only PANE...] [--exclude PANE...]
                                      move claude agents already running in herdr panes under the wrapper
-  claude-hibernate install [--write-rc]  put the `claude` (and `pi`, `agy`) shims on PATH
-  claude-hibernate uninstall
-  claude-hibernate config            show the effective config
+  agent-hibernate install [--write-rc]  put the `claude` (and `pi`, `agy`) shims on PATH
+  agent-hibernate uninstall
+  agent-hibernate config            show the effective config
 ";
 
 fn shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `claude` not found (set real_claude in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `claude` not found (set real_claude in {})", state::config_path().display()))?;
     if !args::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("claude").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -57,7 +57,7 @@ fn shim(args: Vec<String>) -> anyhow::Result<i32> {
 fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_pi(cfg.real_pi.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `pi` not found (set real_pi in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `pi` not found (set real_pi in {})", state::config_path().display()))?;
     if !pi::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("pi").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -68,7 +68,7 @@ fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
 fn agy_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_agy(cfg.real_agy.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `agy` not found (set real_agy in {})", state::config_path().display()))?;
+        .ok_or_else(|| anyhow::anyhow!("agent-hibernate: real `agy` not found (set real_agy in {})", state::config_path().display()))?;
     if !agy::wants_wrapping(&args) {
         let err = retry::exec(std::process::Command::new(&real).arg0("agy").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
@@ -81,6 +81,7 @@ fn main() {
     let argv0 = argv.next().unwrap_or_default();
     let rest: Vec<String> = argv.collect();
     let invoked_as = Path::new(&argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    state::migrate_legacy_config();
 
     let result = if invoked_as == "claude" {
         shim(rest)
@@ -113,7 +114,7 @@ fn main() {
             "uninstall" => cli::uninstall().map(|_| 0),
             "config" => cli::show_config().map(|_| 0),
             "-V" | "--version" | "version" => {
-                println!("claude-hibernate {}", env!("CARGO_PKG_VERSION"));
+                println!("agent-hibernate {}", env!("CARGO_PKG_VERSION"));
                 Ok(0)
             }
             _ => {
@@ -125,7 +126,7 @@ fn main() {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("claude-hibernate: {e:#}");
+            eprintln!("agent-hibernate: {e:#}");
             std::process::exit(1);
         }
     }

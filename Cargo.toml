@@ -1,11 +1,11 @@
 [package]
-name = "claude-hibernate"
+name = "agent-hibernate"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Free the memory of idle Claude Code sessions; resume them on the first keystroke."
 license = "MIT"
-repository = "https://github.com/novarii/claude-hibernate"
+repository = "https://github.com/novarii/agent-hibernate"
 readme = "README.md"
 keywords = ["claude", "claude-code", "memory", "terminal", "pty"]
 categories = ["command-line-utilities", "development-tools"]

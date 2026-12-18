@@ -1,4 +1,4 @@
-//! `claude-hibernate status | sleep | wake | install | uninstall | config`.
+//! `agent-hibernate status | sleep | wake | install | uninstall | config`.
 
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use nix::unistd::Pid;
 
 use crate::args::{Wait, find_real_agy, find_real_claude, find_real_pi};
 use crate::herdr;
-use crate::state::{Config, Status, config_path, now, shim_dir};
+use crate::state::{Config, Status, config_path, legacy_shim_dir, now, shim_dir};
 
 fn rss_kb(pid: u32) -> u64 {
     std::process::Command::new("ps")
@@ -170,7 +170,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
     let found = match targets(sel) {
         Ok(found) => found,
         Err(e) => {
-            herdr::notify("claude-hibernate", &format!("{e:#}"));
+            herdr::notify("agent-hibernate", &format!("{e:#}"));
             return Err(e);
         }
     };
@@ -189,7 +189,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
             1 => "resuming the session".to_string(),
             n => format!("resuming {n} sessions"),
         };
-        herdr::notify("claude-hibernate", &body);
+        herdr::notify("agent-hibernate", &body);
         return Ok(());
     }
     let at = now();
@@ -211,7 +211,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
     } else {
         format!("hibernating {sleeping}; {} stay awake ({})", held.len(), held.join("; "))
     };
-    herdr::notify("claude-hibernate", &body);
+    herdr::notify("agent-hibernate", &body);
     Ok(())
 }
 
@@ -244,6 +244,17 @@ pub fn install(write_rc: bool) -> Result<()> {
         println!("real       {}", real_agy.display());
     }
 
+    // Shims a pre-rename install left behind: point them at this binary, so the
+    // PATH line that install wrote keeps working.
+    for name in ["claude", "pi", "agy"] {
+        let old = legacy_shim_dir().join(name);
+        if old.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&old);
+            symlink(&exe, &old)?;
+            println!("updated    {} -> {}", old.display(), exe.display());
+        }
+    }
+
     let path = config_path();
     if !path.exists() {
         cfg.real_claude.get_or_insert_with(|| real.to_string_lossy().into_owned());
@@ -262,20 +273,20 @@ pub fn install(write_rc: bool) -> Result<()> {
     let on_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join("claude"))
         .find(|p| p.exists())
-        .is_some_and(|p| p == shim);
+        .is_some_and(|p| p == shim || p.canonicalize().ok().as_ref() == Some(&exe));
     if on_path {
         println!("\n`claude` already resolves to the shim. New sessions will hibernate when idle.");
     } else if write_rc {
         let rc = rc_file().context("unknown shell; add the PATH line yourself")?;
         let existing = std::fs::read_to_string(&rc).unwrap_or_default();
         if !existing.contains(&line) {
-            std::fs::write(&rc, format!("{existing}\n# claude-hibernate\n{line}\n"))?;
+            std::fs::write(&rc, format!("{existing}\n# agent-hibernate\n{line}\n"))?;
         }
         println!("\nadded to {}. Open a new shell (or `source` it) and start `claude`.", rc.display());
     } else {
         println!("\nPut the shim ahead of the real claude on your PATH:\n\n    {line}\n");
         if let Some(rc) = rc_file() {
-            println!("Or run `claude-hibernate install --write-rc` to append it to {}.", rc.display());
+            println!("Or run `agent-hibernate install --write-rc` to append it to {}.", rc.display());
         }
     }
     report_running();
@@ -289,15 +300,15 @@ fn report_running() {
     if n == 0 {
         return;
     }
-    println!("\n{n} Claude session{} already running without claude-hibernate.", if n == 1 { " is" } else { "s are" });
+    println!("\n{n} Claude session{} already running without agent-hibernate.", if n == 1 { " is" } else { "s are" });
     if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
         println!("They'll hibernate once restarted with `claude` (`claude --resume` picks up where each left off).");
         return;
     }
-    println!("`claude-hibernate migrate` restarts them under it in place, keeping each conversation:\n");
+    println!("`agent-hibernate migrate` restarts them under it in place, keeping each conversation:\n");
     match crate::migrate::preview() {
-        Ok(0) => println!("\nNone can move right now; run `claude-hibernate migrate` once they're idle."),
-        Ok(_) => println!("\nTo move them: claude-hibernate migrate"),
+        Ok(0) => println!("\nNone can move right now; run `agent-hibernate migrate` once they're idle."),
+        Ok(_) => println!("\nTo move them: agent-hibernate migrate"),
         Err(e) => println!("(could not list them: {e:#})"),
     }
 }
@@ -321,6 +332,7 @@ pub fn unwrapped_claudes() -> Vec<u32> {
         .collect();
     let wrappers: Vec<u32> = Status::load_all().iter().map(|s| s.pid).collect();
     let args_of = |pid: u32| procs.iter().find(|p| p.0 == pid).map_or("", |p| p.3);
+    let ours = |a: &str| a.contains("agent-hibernate") || a.contains(crate::state::LEGACY_NAME);
     procs
         .iter()
         .filter(|&&(pid, ppid, tty, args)| {
@@ -328,8 +340,8 @@ pub fn unwrapped_claudes() -> Vec<u32> {
             argv0.rsplit('/').next() == Some("claude")
                 && !matches!(tty, "?" | "??" | "-") // headless: claude -p from scripts
                 && !args.split_whitespace().any(|a| a == "-p" || a == "--print")
-                && !args.contains("claude-hibernate")
-                && !args_of(ppid).contains("claude-hibernate")
+                && !ours(args)
+                && !ours(args_of(ppid))
                 && !wrappers.contains(&pid)
                 && !procs.iter().any(|c| c.1 == pid && c.3.contains("__pty-leader"))
         })
@@ -353,9 +365,10 @@ fn rc_file() -> Option<PathBuf> {
 
 pub fn uninstall() -> Result<()> {
     for name in ["claude", "pi", "agy"] {
-        let shim = shim_dir().join(name);
-        if std::fs::remove_file(&shim).is_ok() {
-            println!("removed {}", shim.display());
+        for shim in [shim_dir().join(name), legacy_shim_dir().join(name)] {
+            if std::fs::remove_file(&shim).is_ok() {
+                println!("removed {}", shim.display());
+            }
         }
     }
     println!("Running sessions keep their wrapper until they exit. Remove the PATH line from your shell rc if you added one.");

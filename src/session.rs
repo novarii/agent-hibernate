@@ -427,8 +427,8 @@ impl Session {
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?)
-            .env("CLAUDE_HIBERNATE_PID", self.me.to_string())
-            .env("CLAUDE_HIBERNATE_ARG0", self.agent.name());
+            .env("AGENT_HIBERNATE_PID", self.me.to_string())
+            .env("AGENT_HIBERNATE_ARG0", self.agent.name());
         if self.agent == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
         }
@@ -1355,7 +1355,7 @@ impl Session {
         self.draw_waking_screen();
         if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
             self.waking = None;
-            out(format!("\r\nclaude-hibernate: could not resume: {e:#}\r\n").as_bytes());
+            out(format!("\r\nagent-hibernate: could not resume: {e:#}\r\n").as_bytes());
             self.asleep = true;
             return;
         }
@@ -1409,7 +1409,7 @@ fn typed_preview(data: &[u8]) -> String {
 }
 
 pub(crate) fn log(msg: &str) {
-    if let Some(path) = std::env::var_os("CLAUDE_HIBERNATE_LOG") {
+    if let Some(path) = crate::state::env("LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{:.3} {msg}", now());

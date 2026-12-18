@@ -1,4 +1,4 @@
-//! `claude-hibernate migrate`: move Claude Code agents that are already
+//! `agent-hibernate migrate`: move Claude Code agents that are already
 //! running in herdr panes under the wrapper, without losing their sessions.
 //!
 //! For each claude agent that is safe to restart (idle, empty prompt, no
@@ -96,13 +96,15 @@ fn is_wrapper(p: &Value) -> bool {
     let argv: Vec<&str> = p["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let argv0 = argv.first().copied().unwrap_or("");
     let base = argv0.rsplit('/').next().unwrap_or("");
-    if base.starts_with("python") || argv.iter().any(|a| a.contains("claude-hibernate")) {
+    let ours = |s: &str| s.contains("agent-hibernate") || s.contains(crate::state::LEGACY_NAME);
+    if base.starts_with("python") || argv.iter().any(|a| ours(a)) {
         return true;
     }
-    // After an upgrade the old binary shows as "claude-hibernate (deleted)".
+    // After an upgrade the old binary shows as "agent-hibernate (deleted)".
+    let named = |n: &str| n == "agent-hibernate" || n == crate::state::LEGACY_NAME;
     let exe = p["pid"].as_u64().and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
-    exe.is_some_and(|e| e.to_string_lossy().trim_end_matches(" (deleted)").ends_with("/claude-hibernate"))
-        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(|n| n == "claude-hibernate"))
+    exe.is_some_and(|e| e.file_name().is_some_and(|n| named(n.to_string_lossy().trim_end_matches(" (deleted)"))))
+        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(|n| named(&n.to_string_lossy())))
 }
 
 fn is_claude(p: &Value) -> bool {
@@ -291,16 +293,16 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// The `claude` shim to relaunch through: `claude-hibernate install`'s, or
-/// CLAUDE_HIBERNATE_SHIM. It must be a `claude` that resolves to this binary,
+/// The `claude` shim to relaunch through: `agent-hibernate install`'s, or
+/// AGENT_HIBERNATE_SHIM. It must be a `claude` that resolves to this binary,
 /// so herdr still sees a `claude` agent and the session is actually wrapped.
 /// A bare `claude` would run whatever each pane's PATH finds first.
 fn shim() -> Result<PathBuf> {
-    let path = std::env::var_os("CLAUDE_HIBERNATE_SHIM").map(PathBuf::from).unwrap_or_else(|| crate::state::shim_dir().join("claude"));
+    let path = crate::state::env("SHIM").map(PathBuf::from).unwrap_or_else(|| crate::state::shim_dir().join("claude"));
     let me = std::env::current_exe()?.canonicalize()?;
     let ok = path.file_name().is_some_and(|n| n == "claude") && path.canonicalize().ok().as_ref() == Some(&me);
     if !ok {
-        bail!("the claude-hibernate shim is not installed at {}; run `claude-hibernate install` first", path.display());
+        bail!("the agent-hibernate shim is not installed at {}; run `agent-hibernate install` first", path.display());
     }
     Ok(path)
 }
@@ -469,7 +471,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     if o.confirm {
-        print!("Move {total} agents under claude-hibernate? Each one exits and resumes in place. [y/N] ");
+        print!("Move {total} agents under agent-hibernate? Each one exits and resumes in place. [y/N] ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
@@ -525,9 +527,9 @@ mod tests {
             argv: vec!["claude".into(), "--model".into(), "opus".into(), "--resume".into(), "old".into()],
             cwd: "/tmp/my dir".into(), mode: Some("plan".into()),
         };
-        let shim = std::path::Path::new("/home/me/.local/share/claude-hibernate/bin/claude");
+        let shim = std::path::Path::new("/home/me/.local/share/agent-hibernate/bin/claude");
         assert_eq!(relaunch_command(&p, shim),
-            "cd '/tmp/my dir' && /home/me/.local/share/claude-hibernate/bin/claude --model opus --permission-mode plan --resume abc");
+            "cd '/tmp/my dir' && /home/me/.local/share/agent-hibernate/bin/claude --model opus --permission-mode plan --resume abc");
     }
 
 

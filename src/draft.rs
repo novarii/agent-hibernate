@@ -8,7 +8,7 @@
 //! pi: its extension does the same with the editor (pi.rs).
 //!
 //! The wrapper passes the draft to the resumed process in `<pid>.draft-in`,
-//! named by CLAUDE_HIBERNATE_DRAFT_IN, and removes the file once it is back.
+//! named by AGENT_HIBERNATE_DRAFT_IN, and removes the file once it is back.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,8 @@ use serde::Deserialize;
 
 use crate::state::{runtime_dir, write_atomic};
 
-pub const OUT_ENV: &str = "CLAUDE_HIBERNATE_DRAFT_OUT";
-pub const IN_ENV: &str = "CLAUDE_HIBERNATE_DRAFT_IN";
+pub const OUT_ENV: &str = "AGENT_HIBERNATE_DRAFT_OUT";
+pub const IN_ENV: &str = "AGENT_HIBERNATE_DRAFT_IN";
 
 const MOD_FILES: &[(&str, &str)] = &[
     (".claude-plugin/plugin.json", include_str!("../claude-mod/.claude-plugin/plugin.json")),

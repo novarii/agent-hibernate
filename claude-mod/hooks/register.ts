@@ -1,9 +1,9 @@
-// claude-hibernate's Claude Code mod: keeps the prompt draft across a sleep.
+// agent-hibernate's Claude Code mod: keeps the prompt draft across a sleep.
 //
 // The wrapper loads it with `--plugin-dir` (for that process only) and names
 // two files in the environment:
-//   CLAUDE_HIBERNATE_DRAFT_OUT  where to report the prompt box as it stands
-//   CLAUDE_HIBERNATE_DRAFT_IN   on a resume, the draft to put back
+//   AGENT_HIBERNATE_DRAFT_OUT  where to report the prompt box as it stands
+//   AGENT_HIBERNATE_DRAFT_IN   on a resume, the draft to put back
 // Without them it does nothing.
 import type { Register } from 'claude-code'
 
@@ -44,16 +44,16 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     if (!e.isInteractive) return r
-    out = await $.env.get('CLAUDE_HIBERNATE_DRAFT_OUT')
+    out = await $.env.get('AGENT_HIBERNATE_DRAFT_OUT')
     if (!out) return r
-    const from = await $.env.get('CLAUDE_HIBERNATE_DRAFT_IN')
+    const from = await $.env.get('AGENT_HIBERNATE_DRAFT_IN')
     if (from) {
       try {
         draft = JSON.parse(await $.fs.read(from)).text ?? ''
       } catch {
         draft = '' // already put back (the wrapper removes the file), or none
       }
-      await $.env.set('CLAUDE_HIBERNATE_DRAFT_IN', undefined)
+      await $.env.set('AGENT_HIBERNATE_DRAFT_IN', undefined)
     }
     if (draft) $.clock.after(0, () => void restore($))
     $.clock.every(1000, () => void report($, false))

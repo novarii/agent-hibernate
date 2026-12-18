@@ -1,4 +1,4 @@
-// Run with `node --test pi/claude-hibernate.test.ts` (node 23.6+ runs TypeScript).
+// Run with `node --test pi/agent-hibernate.test.ts` (node 23.6+ runs TypeScript).
 // Drives the extension with a fake pi and reads the state file it writes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,8 +8,8 @@ import * as path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ch-pi-ext-"));
 const statePath = path.join(dir, "state");
-process.env.CLAUDE_HIBERNATE_PI_STATE = statePath;
-const { default: extension } = await import("./claude-hibernate.ts");
+process.env.AGENT_HIBERNATE_PI_STATE = statePath;
+const { default: extension } = await import("./agent-hibernate.ts");
 
 type Handler = (e: any, ctx: any) => unknown;
 const handlers = new Map<string, Handler[]>();

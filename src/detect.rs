@@ -164,7 +164,7 @@ fn cache_path() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("claude-hibernate/agent-detection/claude.toml")
+        .join("agent-hibernate/agent-detection/claude.toml")
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -188,7 +188,7 @@ pub fn claude() -> &'static Detector {
 /// Download the published manifest at most once a day, in the background.
 /// Takes effect for sessions started afterwards.
 pub fn refresh_in_background() {
-    if std::env::var("CLAUDE_HIBERNATE_NO_MANIFEST_UPDATE").as_deref() == Ok("1") {
+    if crate::state::env("NO_MANIFEST_UPDATE").as_deref() == Some("1") {
         return;
     }
     let path = cache_path();

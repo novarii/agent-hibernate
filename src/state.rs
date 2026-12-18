@@ -2,7 +2,7 @@
 //!
 //! Each running wrapper owns two files in the runtime dir:
 //!   <pid>.json        written by the wrapper: what `status` shows
-//!   <pid>.hooks.json  written by `claude-hibernate hook`: session id and
+//!   <pid>.hooks.json  written by `agent-hibernate hook`: session id and
 //!                     pending /loop and cron timers
 
 use std::collections::BTreeMap;
@@ -24,28 +24,60 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
 }
 
+/// The name before the rename to agent-hibernate. Sessions started by the old
+/// binary keep running under it, and its config, shims and env vars carry over.
+pub const LEGACY_NAME: &str = "claude-hibernate";
+
+/// `AGENT_HIBERNATE_<suffix>`, falling back to the pre-rename `CLAUDE_HIBERNATE_<suffix>`.
+pub fn env(suffix: &str) -> Option<String> {
+    std::env::var(format!("AGENT_HIBERNATE_{suffix}"))
+        .or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}")))
+        .ok()
+}
+
+fn runtime_dir_named(name: &str) -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(base) => PathBuf::from(base).join(name),
+        None => std::env::temp_dir().join(format!("{name}-{uid}")),
+    }
+}
+
 pub fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("claude-hibernate-{}", unsafe { libc::getuid() })));
-    let dir = if base.ends_with(format!("claude-hibernate-{}", unsafe { libc::getuid() })) {
-        base
-    } else {
-        base.join("claude-hibernate")
-    };
+    let dir = runtime_dir_named("agent-hibernate");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-pub fn config_path() -> PathBuf {
+fn config_dir(name: &str) -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
-        .join("claude-hibernate/config.toml")
+        .join(name)
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir("agent-hibernate").join("config.toml")
 }
 
 pub fn shim_dir() -> PathBuf {
-    home().join(".local/share/claude-hibernate/bin")
+    home().join(".local/share/agent-hibernate/bin")
+}
+
+/// Where the pre-rename `install` put its shims (and the PATH line points).
+pub fn legacy_shim_dir() -> PathBuf {
+    home().join(format!(".local/share/{LEGACY_NAME}/bin"))
+}
+
+/// Carry the pre-rename config over once. Copied, not moved: sessions the old
+/// binary started keep reading it from the old path.
+pub fn migrate_legacy_config() {
+    let new = config_path();
+    let old = config_dir(LEGACY_NAME).join("config.toml");
+    if !new.exists() && old.is_file() {
+        let _ = fs::create_dir_all(new.parent().unwrap_or(Path::new("/")));
+        let _ = fs::copy(&old, &new);
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -84,10 +116,10 @@ impl Config {
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
-        if let Some(secs) = std::env::var("CLAUDE_HIBERNATE_IDLE_SECS").ok().and_then(|v| v.parse::<f64>().ok()) {
+        if let Some(secs) = env("IDLE_SECS").and_then(|v| v.parse::<f64>().ok()) {
             cfg.idle_minutes = secs / 60.0;
         }
-        if std::env::var("CLAUDE_HIBERNATE_DISABLE").as_deref() == Ok("1") {
+        if env("DISABLE").as_deref() == Some("1") {
             cfg.enabled = false;
         }
         cfg
@@ -166,7 +198,7 @@ pub struct Status {
     pub since: f64,
     /// Why it is being kept awake, if it is idle but not eligible.
     pub held_by: Option<String>,
-    /// The last `claude-hibernate sleep` request that was refused: (when, why).
+    /// The last `agent-hibernate sleep` request that was refused: (when, why).
     pub refused: Option<(f64, String)>,
     pub child_pid: Option<u32>,
     /// The agent's RSS just before it was stopped, for `status` savings.
@@ -184,9 +216,12 @@ impl Status {
     }
 
     pub fn load_all() -> Vec<Status> {
-        let Ok(entries) = fs::read_dir(runtime_dir()) else { return vec![] };
-        let mut out: Vec<Status> = entries
-            .flatten()
+        // Sessions the pre-rename binary started still write to its runtime dir.
+        let dirs = [runtime_dir(), runtime_dir_named(LEGACY_NAME)];
+        let mut out: Vec<Status> = dirs
+            .iter()
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flat_map(|entries| entries.flatten())
             .filter(|e| {
                 let name = e.file_name();
                 let name = name.to_string_lossy();

@@ -57,11 +57,11 @@ pub fn plan(session_id: &str, cwd: &Path) -> Option<Plan> {
         return None;
     }
     // For testing: smaller conversations, sooner.
-    let min_tokens = env_u64("CLAUDE_HIBERNATE_COMPACT_MIN_TOKENS").unwrap_or(rules.min_tokens);
+    let min_tokens = crate::state::env("COMPACT_MIN_TOKENS").and_then(|v| v.trim().parse().ok()).unwrap_or(rules.min_tokens);
     if last.tokens < min_tokens {
         return None;
     }
-    let at = match env_u64("CLAUDE_HIBERNATE_COMPACT_AFTER_SECS") {
+    let at = match crate::state::env("COMPACT_AFTER_SECS").and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(secs) => last.at + secs as f64,
         None => last.at + CACHE_TTL_SECS * rules.fire_at,
     };
@@ -137,7 +137,7 @@ pub fn start(real: &Path, flags: &[String], session_id: &str, cwd: &Path) -> Opt
             cmd.env_remove(key);
         }
     }
-    cmd.env_remove("CLAUDE_HIBERNATE_PID");
+    cmd.env_remove("AGENT_HIBERNATE_PID");
     unsafe {
         cmd.pre_exec(|| {
             nix::unistd::setsid()?; // no controlling terminal

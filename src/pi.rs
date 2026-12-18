@@ -1,7 +1,7 @@
 //! pi (https://pi.dev) support: the same wrapper, with pi's own extension
 //! API in place of Claude's hooks and screen rules.
 //!
-//! The wrapper loads `pi/claude-hibernate.ts` into pi with `-e`. The extension
+//! The wrapper loads `pi/agent-hibernate.ts` into pi with `-e`. The extension
 //! writes the session file, busy/idle (agent_start..agent_settled), queued
 //! messages, open dialogs, compaction and unsent editor text to a state file;
 //! the wrapper reads it to decide when pi may sleep and resumes it with
@@ -15,8 +15,8 @@ use serde::Deserialize;
 
 use crate::state::{runtime_dir, write_atomic};
 
-pub const EXTENSION: &str = include_str!("../pi/claude-hibernate.ts");
-pub const STATE_ENV: &str = "CLAUDE_HIBERNATE_PI_STATE";
+pub const EXTENSION: &str = include_str!("../pi/agent-hibernate.ts");
+pub const STATE_ENV: &str = "AGENT_HIBERNATE_PI_STATE";
 
 /// `pi <command>` subcommands, which never start a session.
 const SUBCOMMANDS: &[&str] = &["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"];
@@ -96,7 +96,7 @@ pub fn resume_args(args: &[String]) -> Vec<String> {
     out
 }
 
-/// What the extension reports; see pi/claude-hibernate.ts.
+/// What the extension reports; see pi/agent-hibernate.ts.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct PiState {
