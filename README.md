@@ -103,8 +103,9 @@ agent-hibernate runs `claude -p --resume <id> /compact` at the same point,
 using Claude's own thresholds.
 
 In herdr, sleeping agents keep their name, show a 💤 label and wake on
-`herdr agent prompt`. herdr users can install it as a plugin instead:
-`herdr plugin install novarii/agent-hibernate`.
+`herdr agent prompt`. herdr users can install it as a plugin instead
+(needs `cargo`): `herdr plugin install novarii/agent-hibernate`, then run
+**Set up the agent-hibernate shim** once.
 
 ## Limitations
 
@@ -115,6 +116,9 @@ In herdr, sleeping agents keep their name, show a 💤 label and wake on
 - `SessionStart` and `SessionEnd` hooks run on every wake and sleep.
 - A Claude Code dialog that the detection rules don't know yet can look idle
   until the rules update (they refresh daily). Your typed input is still kept.
+- If a wake fails (say the agent rejects a flag), the session stays asleep,
+  shows the error and keeps what you typed. Press a key to retry, or Ctrl+C
+  twice to quit.
 - pi's built-in pickers (`/model`, `/resume`) don't hold a session awake.
   Closing one loses nothing.
 
@@ -122,7 +126,11 @@ In herdr, sleeping agents keep their name, show a 💤 label and wake on
 
 Run `agent-hibernate install` once. It copies your config, repoints the old
 shims so your existing PATH line keeps working, and sees sessions still running
-under the old binary.
+under the old binary. Keep the old `claude-hibernate` binary until those
+sessions have woken or exited.
+
+With the herdr plugin, replace it: `herdr plugin uninstall novarii.claude-hibernate`,
+then install the new one as above.
 
 ---
 

@@ -363,6 +363,16 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
     if agent["agent"]["agent"].as_str() != Some("claude") {
         bail!("no claude agent after `{cmd}`");
     }
+    // Running under the wrapper, on the same conversation.
+    let wrapped = herdr_json(&["pane", "process-info", "--pane", &p.pane])
+        .map(|v| v["process_info"]["foreground_processes"].as_array().is_some_and(|f| f.iter().any(is_wrapper)))
+        .unwrap_or(false);
+    if !wrapped {
+        bail!("claude restarted but not under agent-hibernate; check the pane");
+    }
+    if agent["agent"]["agent_session"]["value"].as_str().is_some_and(|id| id != p.session_id) {
+        bail!("claude restarted on another conversation; resume {} there", p.session_id);
+    }
     if let Some(name) = &p.name
         && agent["agent"]["name"].as_str() != Some(name)
     {

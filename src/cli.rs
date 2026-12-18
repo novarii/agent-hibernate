@@ -107,9 +107,13 @@ fn watch() -> Result<()> {
         let _ = termios::tcsetattr(stdin, SetArg::TCSANOW, &raw);
     }
     let mut stdout = std::io::stdout();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        let _ = signal_hook::flag::register(sig, stop.clone());
+    }
     let _ = write!(stdout, "\x1b[?1049h\x1b[?25l");
     let result = (|| -> Result<()> {
-        loop {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             // Trim to the terminal width so long titles don't wrap and break the table.
             let cols = term_cols();
             let table: String = status_table().lines().map(|l| l.chars().take(cols).collect::<String>() + "\r\n").collect();
@@ -125,6 +129,7 @@ fn watch() -> Result<()> {
                 }
             }
         }
+        Ok(())
     })();
     let _ = write!(stdout, "\x1b[?25h\x1b[?1049l");
     let _ = stdout.flush();
@@ -148,17 +153,24 @@ fn targets(sel: &[String]) -> Result<Vec<Status>> {
         .iter()
         .map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() })
         .collect();
-    let picked: Vec<Status> = all
-        .into_iter()
-        .filter(|s| {
-            sel.iter().any(|q| {
-                !q.is_empty()
-                    && (q == &s.pid.to_string()
-                        || s.herdr_pane.as_deref() == Some(q.as_str())
-                        || s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str())))
-            })
-        })
-        .collect();
+    let mut picked: Vec<Status> = vec![];
+    for q in sel.iter().filter(|q| !q.is_empty()) {
+        // An exact PID or pane first; a session id prefix only if it names one session.
+        let exact: Vec<&Status> = all.iter().filter(|s| *q == s.pid.to_string() || s.herdr_pane.as_deref() == Some(q.as_str())).collect();
+        let found = if exact.is_empty() {
+            all.iter().filter(|s| s.session_id.as_deref().is_some_and(|id| id.starts_with(q.as_str()))).collect()
+        } else {
+            exact
+        };
+        if found.len() > 1 && found.iter().all(|s| s.herdr_pane.as_deref() != Some(q.as_str())) {
+            bail!("{q} matches {} sessions; use more of the id, or the PID", found.len());
+        }
+        for s in found {
+            if !picked.iter().any(|p| p.pid == s.pid) {
+                picked.push(s.clone());
+            }
+        }
+    }
     if picked.is_empty() {
         bail!("no wrapped session matches {}", sel.join(" "));
     }
@@ -180,7 +192,10 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
         if wake != s.asleep {
             continue;
         }
-        kill(Pid::from_raw(s.pid as i32), if wake { Signal::SIGUSR2 } else { Signal::SIGUSR1 })?;
+        if let Err(e) = kill(Pid::from_raw(s.pid as i32), if wake { Signal::SIGUSR2 } else { Signal::SIGUSR1 }) {
+            println!("  {} gone ({e})", s.pid); // exited since it was listed
+            continue;
+        }
         println!("{} {} {}", if wake { "waking" } else { "asked to sleep:" }, s.pid, s.title);
         asked.push(s.pid);
     }
@@ -196,7 +211,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
     let at = now();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     let mut held = vec![];
-    for s in targets(sel)?.into_iter().filter(|s| asked.contains(&s.pid) && !s.asleep) {
+    for s in Status::load_all().into_iter().filter(|s| asked.contains(&s.pid) && !s.asleep) {
         if let Some((_, why)) = s.refused.filter(|(when, _)| *when >= at - 1.0) {
             println!("  {} stays awake: {why}", s.pid);
             held.push(why);
@@ -406,6 +421,9 @@ pub fn uninstall() -> Result<()> {
 
 pub fn show_config() -> Result<()> {
     let path = config_path();
+    if let Err(e) = Config::load_file() {
+        println!("# error: {e}\n# sessions stay awake until it is fixed");
+    }
     println!("# {}{}", path.display(), if path.exists() { "" } else { " (not created; defaults)" });
     print!("{}", toml::to_string_pretty(&Config::load())?);
     Ok(())

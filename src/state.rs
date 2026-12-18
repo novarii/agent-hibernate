@@ -142,10 +142,12 @@ impl Default for Config {
 impl Config {
     /// Read on every check so edits apply to running sessions.
     pub fn load() -> Self {
-        let mut cfg: Config = fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut cfg = match Self::load_file() {
+            Ok(c) => c,
+            // A typo must not quietly drop exclusions or a disable: keep
+            // sessions awake until the file reads again.
+            Err(_) => Config { enabled: false, ..Default::default() },
+        };
         if let Some(secs) = env("IDLE_SECS").and_then(|v| v.parse::<f64>().ok()) {
             cfg.idle_minutes = secs / 60.0;
         }
@@ -153,6 +155,15 @@ impl Config {
             cfg.enabled = false;
         }
         cfg
+    }
+
+    /// The config file as written; defaults when there is none.
+    pub fn load_file() -> Result<Self, String> {
+        match fs::read_to_string(config_path()) {
+            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", config_path().display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", config_path().display())),
+        }
     }
 
     pub fn excludes(&self, cwd: &Path) -> bool {
