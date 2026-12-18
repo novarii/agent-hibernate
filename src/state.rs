@@ -248,10 +248,14 @@ impl Status {
     pub fn load_all() -> Vec<Status> {
         // Sessions the pre-rename binary started still write to its runtime dir.
         let legacy = runtime_dir_named(LEGACY_NAME);
-        let legacy_ok = fs::symlink_metadata(&legacy).is_ok_and(|m| {
+        // Ours, and nobody else can write to it or to the folder it is in
+        // (the old binary made it 0775, inside a private XDG_RUNTIME_DIR).
+        let private = |d: &Path, mask: u32| {
             use std::os::unix::fs::MetadataExt;
-            m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0
-        });
+            fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & mask == 0)
+        };
+        let legacy_ok = private(&legacy, 0o002)
+            && (private(&legacy, 0o022) || legacy.parent().is_some_and(|p| private(p, 0o077)));
         let dirs: Vec<PathBuf> = std::iter::once(runtime_dir()).chain(legacy_ok.then_some(legacy)).collect();
         let mut out: Vec<Status> = dirs
             .iter()
