@@ -71,27 +71,34 @@ pub fn wants_wrapping(args: &[String]) -> bool {
 /// model and thinking level the session restores itself. Mirrors the value
 /// rules of pi's argument parser, including extension flags (`--x value`).
 pub fn resume_args(args: &[String]) -> Vec<String> {
-    let has_api_key = args.iter().any(|a| a == "--api-key");
+    let has_api_key = args.iter().any(|a| a == "--api-key" || a.starts_with("--api-key="));
     let mut out = vec![];
     let mut i = 0;
     while i < args.len() {
-        let a = args[i].as_str();
+        let whole = args[i].as_str();
         i += 1;
+        // `--flag=value`: the flag's name decides, and it takes nothing more.
+        let (a, inline) = match whole.split_once('=') {
+            Some((n, _)) if n.starts_with("--") => (n, true),
+            _ => (whole, false),
+        };
         if a == "--" {
             break; // everything after is the prompt and files
         }
         if !a.starts_with('-') || a.starts_with('@') {
             continue; // a prompt or @file
         }
-        let mut group = vec![a.to_string()];
+        let mut group = vec![whole.to_string()];
         let next = args.get(i);
-        let takes = if VALUE_FLAGS.contains(&a) {
+        let takes = if inline {
+            false
+        } else if VALUE_FLAGS.contains(&a) {
             next.is_some()
         } else if OPTIONAL_VALUE_FLAGS.contains(&a) {
             next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
         } else if BOOL_FLAGS.contains(&a) {
             false
-        } else if a.starts_with("--") && !a.contains('=') {
+        } else if a.starts_with("--") {
             // An extension flag: pi gives it the next argument as a value.
             next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
         } else {
@@ -114,17 +121,40 @@ pub fn resume_args(args: &[String]) -> Vec<String> {
 /// the session: `--session` with its value, and the directories it is found
 /// by unless `have` (the user's flags) names them already.
 pub fn session_args(reported: &[String], have: &[String]) -> Option<Vec<String>> {
-    let value = |flag: &str| reported.iter().position(|a| a == flag).and_then(|i| reported.get(i + 1)).cloned();
+    let value = |flag: &str| reported_value(reported, flag);
     let mut out = vec![];
     for flag in ["--agent-dir", "--session-dir"] {
-        if let Some(v) = value(flag)
-            && !have.iter().any(|a| a == flag)
-        {
-            out.extend([flag.to_string(), v]);
+        if let Some(v) = value(flag) {
+            // The reported one wins over the user's, which may name another.
+            if reported_value(have, flag).as_deref() != Some(v.as_str()) {
+                out.extend([flag.to_string(), v]);
+            }
         }
     }
     out.extend(["--session".to_string(), value("--session")?]);
     Some(out)
+}
+
+/// The value of `flag` in a command: `--flag v` or `--flag=v`, the last one.
+fn reported_value(argv: &[String], flag: &str) -> Option<String> {
+    let mut found = None;
+    for (i, a) in argv.iter().enumerate() {
+        if a == flag {
+            found = argv.get(i + 1).cloned();
+        } else if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            found = Some(v.to_string());
+        }
+    }
+    found
+}
+
+/// Whether pi's reported command opens the session its extension shows:
+/// `--session` names the id or the file.
+pub fn same_session(reported: &[String], id: Option<&str>, file: Option<&str>) -> bool {
+    match reported_value(reported, "--session") {
+        Some(s) => Some(s.as_str()) == id || Some(s.as_str()) == file,
+        None => false,
+    }
 }
 
 /// What the extension reports; see pi/agent-hibernate.ts.
@@ -273,6 +303,11 @@ mod tests {
         let rep = v(&["pi", "--session-dir", "/s", "--session", "abc", "-e", "/x.ts"]);
         assert_eq!(session_args(&rep, &[]), Some(v(&["--session-dir", "/s", "--session", "abc"])));
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/s"])), Some(v(&["--session", "abc"])));
+        // The reported directory wins over another the user gave.
+        assert_eq!(session_args(&rep, &v(&["--session-dir", "/old"])), Some(v(&["--session-dir", "/s", "--session", "abc"])));
+        assert!(same_session(&rep, Some("abc"), None) && !same_session(&rep, Some("xyz"), Some("/f")));
+        assert_eq!(resume_args(&v(&["--session=old", "--model=x", "--tools=a,b", "fix"])), v(&["--tools=a,b"]));
+        assert_eq!(resume_args(&v(&["--api-key=k", "--model", "m"])), v(&["--api-key=k", "--model", "m"]));
         assert_eq!(session_args(&v(&["pi"]), &[]), None);
     }
 

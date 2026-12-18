@@ -59,7 +59,8 @@ pub fn run(real: &str, args: &[String]) -> i32 {
                 let _ = kill(getpid(), Signal::SIGSTOP);
                 // Continued by the wrapper after `fg`.
                 let _ = tcsetpgrp(stdin, child);
-                let _ = kill(child, Signal::SIGCONT);
+                // The whole group: what the agent started stopped with it.
+                let _ = kill(Pid::from_raw(-child.as_raw()), Signal::SIGCONT);
             }
             Ok(WaitStatus::Exited(_, code)) => return code,
             Ok(WaitStatus::Signaled(_, sig, _)) => return 128 + sig as i32,

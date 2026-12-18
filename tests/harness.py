@@ -53,8 +53,17 @@ class Run:
                 return s
         raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
 
-    def lines(self):
-        return open(self.log).read().splitlines() if os.path.exists(self.log) else []
+    def entries(self):
+        """(session, pid, text) for every line the agent received."""
+        if not os.path.exists(self.log):
+            return []
+        return [tuple(l.split(" ", 2)) + ("",) * (3 - len(l.split(" ", 2))) for l in open(self.log).read().splitlines()]
+
+    def texts(self):
+        return [e[2] for e in self.entries()]
+
+    def session(self):
+        return re.findall(rb"session ([0-9a-f-]{36})", self.out)[-1].decode()
 
     def stop(self):
         try:
@@ -80,11 +89,11 @@ def sleeps_and_wakes_with_keys():
     r = Run()
     s = r.wait_for(asleep, 15, "sleep")
     assert "hibernated" in r.out.decode(errors="replace")[-2000:]
-    sid = re.search(rb"session ([0-9a-f-]{36})", r.out).group(1).decode()
+    sid = r.session()
     r.send("hello there\r", 0.1)
     r.wait_for(awake, 10, "wake")
     r.pump(2)
-    assert r.lines() == [f"{sid} hello there"], r.lines()
+    assert [(e[0], e[2]) for e in r.entries()] == [(sid, "hello there")], r.entries()
     r.stop()
 
 
@@ -124,7 +133,7 @@ def failed_resume_keeps_keys():
     flag = os.path.join(TMP, "fail-now")
     r = Run({"FAKE_FAIL_FILE": flag})
     r.wait_for(asleep, 15, "sleep")
-    sid = re.search(rb"session ([0-9a-f-]{36})", r.out).group(1).decode()
+    sid = r.session()
     open(flag, "w").close()
     r.send("first try\r", 3)
     assert b"the resume exited (3)" in r.out, r.out[-800:]
@@ -133,19 +142,61 @@ def failed_resume_keeps_keys():
     r.send(" again\r", 0.1)
     r.wait_for(awake, 10, "wake on the second try")
     r.pump(2)
-    assert r.lines() == [f"{sid} first try", f"{sid}  again"], r.lines()
+    assert [(e[0], e[2]) for e in r.entries()] == [(sid, "first try"), (sid, " again")], r.entries()
     r.stop()
 
 
 def keys_while_stopping_are_kept():
-    # SIGUSR1 then keys at once: they land while the agent is going down.
-    r = Run(idle=600)
-    r.pump(1.5)
-    os.kill(r.pid, signal.SIGUSR1)
-    r.send("typed during stop\r", 0.0)
-    r.wait_for(lambda s: not s["asleep"] and r.lines(), 15, "wake with the keys")
+    # The agent takes 2s to exit; keys typed then go to the resumed one, once.
+    r = Run({"FAKE_SLOW_EXIT": "1"})
+    r.wait_for(lambda s: s.get("stopping"), 15, "stopping")
+    assert open(r.log + ".events").read().startswith("stopping"), "not stopping yet"
+    first_pid = open(r.log + ".events").read().split()[1]
+    r.send("typed during stop\r", 0.1)
+    r.wait_for(lambda s: not s["asleep"] and r.entries(), 15, "wake with the keys")
     r.pump(1)
-    assert [l.split(" ", 1)[1] for l in r.lines()] == ["typed during stop"], r.lines()
+    e = r.entries()
+    assert [x[2] for x in e] == ["typed during stop"] and e[0][1] != first_pid, e
+    r.stop()
+
+
+def replay_stops_at_a_dialog():
+    # Two lines held for the wake; the first opens a dialog. The second must
+    # wait for it, not answer it.
+    r = Run()
+    r.wait_for(asleep, 15, "sleep")
+    r.send("block\rnext\r", 0.1)
+    r.wait_for(awake, 10, "wake")
+    r.pump(3)
+    assert r.texts() == ["block"], r.entries()
+    r.send("y", 1)
+    r.pump(1.5)
+    assert r.texts() == ["block", "answer:'y'", "next"], r.entries()
+    r.stop()
+
+
+def wrapped_resume_clears():
+    # The resumed agent clears its command: the old one must not be used again.
+    flag = os.path.join(TMP, "clear-now")
+    r = Run({"FAKE_CLEAR_FILE": flag})
+    r.wait_for(asleep, 15, "sleep")
+    open(flag, "w").close()
+    r.send("x", 0.1)
+    r.wait_for(awake, 10, "wake")
+    r.pump(8)
+    s = r.status()
+    assert not s["asleep"] and "how to resume" in (s.get("held_by") or ""), s
+    os.remove(flag)
+    r.stop()
+
+
+def typing_without_enter_holds_wrapped():
+    r = Run()
+    r.pump(1.5)
+    r.send("half typed", 0.1)
+    r.pump(7)
+    s = r.status()
+    assert not s["asleep"] and "typed since" in (s.get("held_by") or ""), s
     r.stop()
 
 
@@ -170,7 +221,8 @@ def reports_to_the_outer_terminal():
     m = ours[0]
     assert int(m.group(2)) == r.pid, (m.group(2), r.pid)
     argv = [base64.b64decode(a).decode() for a in m.group(3).split(b",")]
-    assert argv[0] == os.path.realpath(FAKE) and argv[1] == "--session", argv
+    # Back under the wrapper.
+    assert argv[0] == os.path.realpath(BIN) and argv[1:3] == ["wrap", "--"] and argv[3] == os.path.realpath(FAKE), argv
     # The agent got our token, not the outer one.
     assert token.encode() not in r.out, "token leaked"
     r.send("quit\r", 1.5)
@@ -179,19 +231,25 @@ def reports_to_the_outer_terminal():
 
 
 def forged_resume_is_ignored():
-    # Output that merely passes through (cat of a file) can't set the command.
+    # The agent's own output carries a report with a bad mac (as `cat` of a
+    # file would): it must change nothing, and the wake uses the real command.
     r = Run()
     r.pump(1.5)
-    forged = "\x1b]7577;pid=1:time=%d:argv=c2g=:mac=%s\x1b\\" % (time.time(), "0" * 64)
-    r.send(f"{forged}\r", 0.5)
+    sid = r.session()
+    r.send("forge\r", 2.5)
     r.wait_for(asleep, 15, "sleep")
-    lines = open(os.path.join(TMP, "wrapper.log")).read()
-    assert "c2g=" not in lines
+    r.send("after\r", 0.1)
+    r.wait_for(awake, 10, "wake")
+    r.pump(2)
+    assert r.entries()[-1][0] == sid and r.texts()[-1] == "after", r.entries()
+    log = open(os.path.join(TMP, "wrapper.log")).read()
+    assert "/bin/sh" not in log and "L2Jpbi9zaA" not in log
     r.stop()
 
 
 SCENARIOS = [sleeps_and_wakes_with_keys, working_holds_it_awake, blocked_holds_it_awake, no_reports_no_sleep,
-             failed_resume_keeps_keys, keys_while_stopping_are_kept, replies_dont_wake,
+             failed_resume_keeps_keys, keys_while_stopping_are_kept, replay_stops_at_a_dialog,
+             wrapped_resume_clears, typing_without_enter_holds_wrapped, replies_dont_wake,
              reports_to_the_outer_terminal, forged_resume_is_ignored]
 
 if __name__ == "__main__":

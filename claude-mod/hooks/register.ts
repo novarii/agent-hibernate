@@ -15,6 +15,7 @@ let restored = 0
 let draft = ''
 let tries = 0
 let restoring = false
+let polling = false
 
 /** Writes the prompt box to `out` on a change, and every few seconds so the
  *  wrapper can tell a report is newer than the last key it passed through.
@@ -54,7 +55,13 @@ export const register: Register = on => {
     out = await $.env.get('AGENT_HIBERNATE_DRAFT_OUT')
     if (!out) return r
     const from = await $.env.get('AGENT_HIBERNATE_DRAFT_IN')
-    if (from) {
+    // Only into the conversation the draft came from, never a fresh one.
+    const expect = await $.env.get('AGENT_HIBERNATE_DRAFT_SESSION')
+    const here = await $.session.id()
+    if (from && expect && here !== expect) {
+      restored = -1
+      await $.env.set('AGENT_HIBERNATE_DRAFT_IN', undefined)
+    } else if (from) {
       try {
         draft = JSON.parse(await $.fs.read(from)).text ?? ''
       } catch {
@@ -66,7 +73,10 @@ export const register: Register = on => {
       restoring = true
       $.clock.after(0, () => void restore($))
     }
-    $.clock.every(1000, () => void report($, false))
+    if (!polling) {
+      polling = true
+      $.clock.every(1000, () => void report($, false))
+    }
     await report($, true)
     return r
   })

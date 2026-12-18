@@ -265,6 +265,8 @@ pub struct Status {
     /// The agent's RSS just before it was stopped, for `status` savings.
     pub freed_kb: u64,
     pub herdr_pane: Option<String>,
+    /// Going to sleep: the agent was asked to exit. `wake` still applies.
+    pub stopping: bool,
     /// When the wrapper process started (epoch seconds): with the PID, which
     /// process this record is, so a reused PID isn't mistaken for it.
     pub started: f64,

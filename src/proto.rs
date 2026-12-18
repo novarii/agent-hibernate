@@ -20,7 +20,14 @@ use sha2::{Digest, Sha256};
 /// The feature reply for OSC 7501: every state and kind the spec lists.
 pub const STATUS_REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
 pub const TOKEN_ENV: &str = "OSC7577_TOKEN";
-const MAX_BODY: usize = 8192;
+/// OSC 7501 limits from the spec: whole sequence, records per terminal, id.
+const MAX_STATUS: usize = 4096;
+const MAX_RECORDS: usize = 256;
+const MAX_ID: usize = 128;
+const MAX_SEGMENTS: usize = 8;
+/// What we accept of an OSC 7577 report (the spec's minimum is 2048).
+const MAX_RESUME: usize = 8192;
+const MAX_ARGV: usize = 64;
 const TIME_WINDOW: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +46,7 @@ impl State {
             "working" => State::Working,
             "done" => State::Done,
             "blocked" => State::Blocked,
-            // agy before the spec settled on `error`.
-            "error" | "failed" => State::Error,
+            "error" => State::Error,
             _ => return None,
         })
     }
@@ -78,30 +84,36 @@ pub enum StatusEvent {
     Ignored,
 }
 
-/// The status records an agent reported, by id (`""` is the root record).
+/// The status records an agent reported, by id (`""` is the root record),
+/// with when each was last set, for evicting the oldest past the limit.
 #[derive(Debug, Default)]
 pub struct Statuses {
-    records: BTreeMap<String, Record>,
+    records: BTreeMap<String, (Record, u64)>,
+    serial: u64,
     /// Any report was ever applied: the agent speaks the protocol.
     seen: bool,
-    /// When the last report was applied (epoch seconds).
+    /// When the records last changed, and when one last went to `working`
+    /// or `blocked` (epoch seconds).
     pub changed_at: f64,
+    pub worked_at: f64,
 }
 
 fn valid_id(id: &str) -> bool {
-    id.split('/').all(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
+    id.len() <= MAX_ID
+        && id.split('/').count() <= MAX_SEGMENTS
+        && id.split('/').all(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
 }
 
 fn valid_value(v: &str) -> bool {
     v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b))
 }
 
-/// Standard base64 of UTF-8 text without control characters; padding optional.
+/// Standard base64 of UTF-8 text without control characters. Padding is
+/// optional, but padding that is there must be right.
 fn decode_text(v: &str) -> Option<String> {
-    let engine = base64::engine::GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
-    );
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    let mode = if v.ends_with('=') { DecodePaddingMode::RequireCanonical } else { DecodePaddingMode::RequireNone };
+    let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(mode));
     let text = String::from_utf8(engine.decode(v).ok()?).ok()?;
     (!text.chars().any(char::is_control)).then_some(text)
 }
@@ -109,7 +121,7 @@ fn decode_text(v: &str) -> Option<String> {
 impl Statuses {
     /// Apply the body of one sequence (what follows `7501;`).
     pub fn apply(&mut self, body: &[u8]) -> StatusEvent {
-        if body.len() > MAX_BODY {
+        if body.len() + 8 > MAX_STATUS {
             return StatusEvent::Ignored;
         }
         let Ok(body) = std::str::from_utf8(body) else { return StatusEvent::Ignored };
@@ -117,19 +129,24 @@ impl Statuses {
             return StatusEvent::Query;
         }
         let mut pairs: HashMap<&str, &str> = HashMap::new();
+        let mut id = None;
         for pair in body.split(':') {
-            // A malformed pair is skipped; the rest still counts.
             let Some((k, v)) = pair.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
+            if k == "id" {
+                id = Some(v); // checked below: a bad id never falls back to the root
+            }
+            // A malformed pair is skipped; the rest still counts.
             if k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase()) || !valid_value(v) {
                 continue;
             }
             pairs.insert(k, v); // the last value wins
         }
-        let id = pairs.get("id").copied().unwrap_or("");
-        if !id.is_empty() && !valid_id(id) {
-            return StatusEvent::Ignored;
-        }
+        let id = match id {
+            None => "",
+            Some(id) if valid_id(id) => id,
+            Some(_) => return StatusEvent::Ignored,
+        };
         let Some(state) = pairs.get("state").copied() else { return StatusEvent::Ignored };
         let text = |k: &str| match pairs.get(k) {
             None => Some(String::new()),
@@ -140,38 +157,65 @@ impl Statuses {
         if text("title").is_none() {
             return StatusEvent::Ignored;
         }
-        let before = self.records.clone();
-        if state == "clear" {
+        let changed = if state == "clear" {
+            let before = self.records.len();
             if id.is_empty() {
                 self.records.clear();
             } else {
                 let below = format!("{id}/");
                 self.records.retain(|k, _| k != id && !k.starts_with(&below));
             }
+            self.records.len() != before
         } else {
             let Some(state) = State::parse(state) else { return StatusEvent::Ignored };
-            let kind = if state == State::Blocked { pairs.get("kind").copied().unwrap_or("").to_string() } else { String::new() };
-            self.records.insert(id.to_string(), Record { state, kind, msg });
-        }
+            let kind = match pairs.get("kind").copied() {
+                Some(k @ ("permission" | "question" | "auth")) if state == State::Blocked => k.to_string(),
+                _ => String::new(),
+            };
+            // Working, or stopped to ask: either way it acted on what was sent.
+            if matches!(state, State::Working | State::Blocked) {
+                self.worked_at = crate::state::now();
+            }
+            let record = Record { state, kind, msg };
+            self.serial += 1;
+            let changed = self.records.get(id).is_none_or(|(r, _)| *r != record);
+            self.records.insert(id.to_string(), (record, self.serial));
+            if self.records.len() > MAX_RECORDS
+                && let Some(oldest) = self.records.iter().filter(|(k, _)| !k.is_empty()).min_by_key(|(_, (_, n))| *n).map(|(k, _)| k.clone())
+            {
+                self.records.remove(&oldest);
+            }
+            changed
+        };
         self.seen = true;
         // A repeated report is not news: only a change counts as use.
-        if self.records != before {
+        if changed {
             self.changed_at = crate::state::now();
         }
         StatusEvent::Applied
     }
 
+    /// A full reset (RIS) removes every record.
+    pub fn reset(&mut self) {
+        self.records.clear();
+    }
+
+    /// A new shell prompt (OSC 133 A) ends what was working or blocked.
+    pub fn prompt_started(&mut self) {
+        self.records.retain(|_, (r, _)| !matches!(r.state, State::Working | State::Blocked));
+    }
+
     pub fn root(&self) -> Option<&Record> {
-        self.records.get("")
+        self.records.get("").map(|(r, _)| r)
     }
 
     pub fn blocked(&self) -> bool {
-        self.records.values().any(|r| r.state == State::Blocked)
+        self.records.values().any(|(r, _)| r.state == State::Blocked)
     }
 
     /// Every record rests, and there is a root record to say so.
     pub fn resting(&self) -> bool {
-        self.root().is_some() && self.records.values().all(|r| r.state.resting())
+        self.root().is_some() && self.records.values().all(|(r, _)| r.state.resting())
     }
 
     /// Why the agent is not at rest by its own report; `None` when it is.
@@ -184,7 +228,7 @@ impl Statuses {
             return Some(format!("{name} has not reported its state yet"));
         };
         let (id, r) = std::iter::once(("", root))
-            .chain(self.records.iter().map(|(k, v)| (k.as_str(), v)))
+            .chain(self.records.iter().map(|(k, (v, _))| (k.as_str(), v)))
             .find(|(_, r)| !r.state.resting())?;
         let what = if id.is_empty() { name.to_string() } else { format!("{name} ({id})") };
         Some(match (r.state, r.kind.as_str()) {
@@ -219,6 +263,27 @@ pub struct ResumeState {
     token: String,
     last_time: HashMap<u32, i64>,
     pub record: Option<Resume>,
+    /// The agent itself has reported (a command, a clear, or a refused
+    /// report that dropped its record): `record` is its word, not a default.
+    pub reported: bool,
+}
+
+static OUTER_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Take the token of the terminal we run in out of the environment, before
+/// any thread or child starts: nothing we start may report to it but us.
+pub fn take_outer_token() {
+    let token = std::env::var(TOKEN_ENV)
+        .ok()
+        .filter(|t| (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    // SAFETY: called first thing in main, while single-threaded.
+    unsafe { std::env::remove_var(TOKEN_ENV) };
+    let _ = OUTER_TOKEN.set(token);
+}
+
+/// The outer terminal's token, if it gave us one.
+pub fn outer_token() -> Option<String> {
+    OUTER_TOKEN.get().cloned().flatten()
 }
 
 /// A fresh token: 32 characters of `[A-Za-z0-9_-]` (192 bits) from the OS.
@@ -232,7 +297,7 @@ fn new_token() -> String {
 
 impl Default for ResumeState {
     fn default() -> Self {
-        Self { token: new_token(), last_time: HashMap::new(), record: None }
+        Self { token: new_token(), last_time: HashMap::new(), record: None, reported: false }
     }
 }
 
@@ -243,27 +308,37 @@ impl ResumeState {
 
     /// Apply the body of one sequence (what follows `7577;`). `owner_ok`
     /// says whether a pid may own a record here (the agent itself).
-    pub fn apply(&mut self, body: &[u8], now: i64, owner_ok: impl Fn(u32) -> bool) -> ResumeEvent {
-        if body.len() > MAX_BODY {
-            return ResumeEvent::Ignored;
+    /// Whether a body carries a valid mac for this terminal's token: checked
+    /// before anything else, and before a report is kept to apply.
+    pub fn verified(&self, body: &[u8]) -> bool {
+        if body.len() > MAX_RESUME {
+            return false;
         }
-        let Ok(body) = std::str::from_utf8(body) else { return ResumeEvent::Ignored };
-        let Some((signed, mac)) = body.rsplit_once(":mac=") else { return ResumeEvent::Ignored };
+        let Ok(body) = std::str::from_utf8(body) else { return false };
+        let Some((signed, mac)) = body.rsplit_once(":mac=") else { return false };
         if mac.len() != 64 || !mac.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return ResumeEvent::Ignored;
+            return false;
         }
         let want = Sha256::digest(format!("{signed}:{}", self.token).as_bytes());
         let want: String = want.iter().map(|b| format!("{b:02x}")).collect();
         // Compared in full, without an early exit.
-        if want.bytes().zip(mac.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        want.bytes().zip(mac.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+
+    pub fn apply(&mut self, body: &[u8], now: i64, owner_ok: impl Fn(u32) -> bool) -> ResumeEvent {
+        if !self.verified(body) {
             return ResumeEvent::Ignored;
         }
+        let Some((signed, _)) = std::str::from_utf8(body).ok().and_then(|b| b.rsplit_once(":mac=")) else {
+            return ResumeEvent::Ignored;
+        };
         let mut pairs: HashMap<&str, &str> = HashMap::new();
         let mut malformed = false;
         for pair in signed.split(':') {
             match pair.split_once('=') {
                 Some((k, v)) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase()) && valid_value(v) => {
-                    malformed |= pairs.insert(k, v).is_some(); // a repeated key
+                    // A repeated key, `mac` included, is malformed.
+                    malformed |= pairs.insert(k, v).is_some() || k == "mac";
                 }
                 _ => malformed = true,
             }
@@ -279,9 +354,15 @@ impl ResumeState {
         if self.last_time.get(&pid).is_some_and(|t| time < *t) {
             return ResumeEvent::Ignored; // older than one already accepted
         }
+        // Verified: an older report can't come back after this one, even if
+        // this one is refused.
+        self.last_time.insert(pid, time);
+        let owner = owner_ok(pid);
         let reject = |s: &mut Self, why| {
-            if s.record.as_ref().is_some_and(|r| r.pid == pid) {
+            // The agent's command changed to one we can't take: it has none.
+            if owner {
                 s.record = None;
+                s.reported = true;
             }
             ResumeEvent::Rejected(why)
         };
@@ -293,15 +374,20 @@ impl ResumeState {
         {
             return reject(self, "needs a key this terminal lacks");
         }
-        if !owner_ok(pid) {
+        if !owner {
             return reject(self, "pid is not the agent");
         }
-        self.last_time.insert(pid, time);
+        self.reported = true;
+        let cwd = match pairs.get("cwd") {
+            None => None,
+            Some(v) => match decode_text(v).filter(|p| p.starts_with('/')) {
+                Some(p) => Some(PathBuf::from(p)),
+                None => return reject(self, "bad cwd"),
+            },
+        };
         match (pairs.get("argv"), pairs.get("clear")) {
             (None, Some(&"1")) => {
-                if self.record.as_ref().is_some_and(|r| r.pid == pid) {
-                    self.record = None;
-                }
+                self.record = None;
                 ResumeEvent::Cleared
             }
             (Some(argv), None) => {
@@ -310,22 +396,27 @@ impl ResumeState {
                 };
                 let first = argv.first().map(String::as_str).unwrap_or("");
                 let bare = !first.is_empty() && !first.contains('/') && !first.starts_with('-');
-                if !(bare || first.starts_with('/')) || argv.len() > 256 {
+                if !(bare || first.starts_with('/')) || argv.len() > MAX_ARGV {
                     return reject(self, "bad program");
                 }
-                let cwd = match pairs.get("cwd") {
-                    None => None,
-                    Some(v) => match decode_text(v).filter(|p| p.starts_with('/')) {
-                        Some(p) => Some(PathBuf::from(p)),
-                        None => return reject(self, "bad cwd"),
-                    },
-                };
                 self.record = Some(Resume { argv, cwd, pid });
                 ResumeEvent::Recorded
             }
             _ => reject(self, "needs exactly one of argv and clear"),
         }
     }
+}
+
+/// Whether a command fits OSC 7577: no control characters, a bare name or
+/// absolute path first, an absolute directory, within the argument limit.
+pub fn reportable(r: &Resume) -> bool {
+    let text = |s: &str| !s.chars().any(char::is_control);
+    let first = r.argv.first().map(String::as_str).unwrap_or("");
+    let bare = !first.is_empty() && !first.contains('/') && !first.starts_with('-');
+    (bare || first.starts_with('/'))
+        && r.argv.len() <= MAX_ARGV
+        && r.argv.iter().all(|a| text(a))
+        && r.cwd.as_ref().is_none_or(|c| c.is_absolute() && text(&c.to_string_lossy()))
 }
 
 /// Sign a report body with a token, as a program does (the fake agent, tests).
@@ -367,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn records_are_capped() {
+        let mut s = Statuses::default();
+        st(&mut s, "state=idle");
+        for i in 0..300 {
+            st(&mut s, &format!("state=done:id=t{i}"));
+        }
+        assert!(s.records.len() <= MAX_RECORDS && s.root().is_some());
+        s.reset();
+        assert!(s.root().is_none());
+    }
+
+    #[test]
     fn child_records_hold_too() {
         let mut s = Statuses::default();
         st(&mut s, "state=idle");
@@ -380,7 +483,8 @@ mod tests {
     fn bad_reports_change_nothing() {
         let mut s = Statuses::default();
         st(&mut s, "state=idle");
-        for bad in ["state=sleeping", "kind=permission", "state=working:id=a//b", "state=working:msg=a", "state=working:msg=Cg=="] {
+        for bad in ["state=sleeping", "kind=permission", "state=working:id=a//b", "state=working:msg=a", "state=working:msg=Cg==",
+            "state=idle:id=", "state=clear:id=", "state=idle:id=bad!", "state=failed", "state=working:msg=YQ="] {
             assert_eq!(st(&mut s, bad), StatusEvent::Ignored, "{bad}");
         }
         assert!(s.resting());
@@ -431,5 +535,8 @@ mod tests {
         // Strict: a repeated key or an unknown needed key is refused.
         assert!(matches!(report(&mut r, &format!("pid=42:time=1000:time=1000:argv={}", b64("sh")), 1000), ResumeEvent::Rejected(_)));
         assert!(matches!(report(&mut r, &format!("pid=42:time=1001:need=env:argv={}", b64("sh")), 1000), ResumeEvent::Rejected(_)));
+        assert!(matches!(report(&mut r, &format!("pid=42:time=1002:mac={}:argv={}", "0".repeat(64), b64("sh")), 1000), ResumeEvent::Rejected(_)));
+        // After a refused report, an older one can't come back.
+        assert_eq!(report(&mut r, &format!("pid=42:time=1001:argv={}", b64("sh")), 1000), ResumeEvent::Ignored);
     }
 }

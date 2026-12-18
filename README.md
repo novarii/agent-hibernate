@@ -135,6 +135,12 @@ In herdr, sleeping agents keep their name, show a 💤 label and wake on
   twice to quit.
 - pi's and agy's built-in pickers (`/model`, `/resume`) report idle and
   don't hold a session awake. Closing one loses nothing.
+- Status reports (OSC 7501) carry no signature, so text an agent prints from
+  elsewhere (a file it shows, a remote shell) could claim it is idle. Claude,
+  pi and agy have their own checks on top; a program under `wrap` has only
+  its reports.
+- If a resumed agent isn't back at its prompt within 30 seconds, what you
+  typed for it is printed above it rather than sent.
 
 ## Upgrading from claude-hibernate
 

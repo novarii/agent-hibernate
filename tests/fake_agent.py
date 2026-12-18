@@ -8,7 +8,7 @@ It probes for OSC 7501 and reports only if answered, keeps a line editor
 the next key. `quit` exits 0. Every submitted line is appended to
 $FAKE_AGENT_LOG as `<session> <line>`, so a test can see what reached it.
 """
-import base64, hashlib, os, select, sys, termios, time, tty, uuid
+import base64, hashlib, os, select, signal, sys, termios, time, tty, uuid
 
 LOG = os.environ.get("FAKE_AGENT_LOG")
 TOKEN = os.environ.pop("OSC7577_TOKEN", None)
@@ -43,13 +43,28 @@ def status(state, kind=None, msg=None):
     w(f"\x1b]7501;{body}\x1b\\")
 
 
-def report_resume():
+def report_resume(clear=False):
     if not TOKEN:
         return
     argv = [os.path.realpath(sys.argv[0]), "--session", session]
-    body = f"pid={os.getpid()}:time={int(time.time())}:argv={','.join(b64(a) for a in argv)}:cwd={b64(os.getcwd())}"
+    head = f"pid={os.getpid()}:time={int(time.time())}"
+    body = f"{head}:clear=1" if clear else f"{head}:argv={','.join(b64(a) for a in argv)}:cwd={b64(os.getcwd())}"
     mac = hashlib.sha256(f"{body}:{TOKEN}".encode()).hexdigest()
     w(f"\x1b]7577;{body}:mac={mac}\x1b\\")
+
+
+def slow_exit(*_):
+    # FAKE_SLOW_EXIT: take a while to go down, saying so, like an agent saving.
+    w("\r\nfake: stopping\r\n")
+    if LOG:
+        with open(LOG + ".events", "a") as f:
+            f.write(f"stopping {os.getpid()}\n")
+    time.sleep(2)
+    sys.exit(0)
+
+
+if os.environ.get("FAKE_SLOW_EXIT"):
+    signal.signal(signal.SIGTERM, slow_exit)
 
 
 old = termios.tcgetattr(0)
@@ -64,8 +79,9 @@ try:
         if r:
             got += os.read(0, 1024)
     status_on = b"\x1b]7501;?" in got and not os.environ.get("FAKE_NO_STATUS")
-    w(f"fake agent, session {session}\r\n> ")
-    report_resume()
+    w(f"fake agent, session {session} pid {os.getpid()}\r\n> ")
+    clear_file = os.environ.get("FAKE_CLEAR_FILE")
+    report_resume(clear=bool("--session" in args and clear_file and os.path.exists(clear_file)))
     status("idle")
     line, busy_until, blocked = "", 0.0, False
     while True:
@@ -81,18 +97,25 @@ try:
             break
         for ch in data.decode(errors="replace"):
             if blocked:
+                # The key answers the dialog: logged, so a test sees a misdirected one.
                 blocked = False
+                if LOG:
+                    with open(LOG, "a") as f:
+                        f.write(f"{session} {os.getpid()} answer:{ch!r}\n")
                 status("idle")
                 continue
             if ch in "\r\n":
                 if LOG:
                     with open(LOG, "a") as f:
-                        f.write(f"{session} {line}\n")
+                        f.write(f"{session} {os.getpid()} {line}\n")
                 if line == "quit":
                     w("\r\nbye\r\n")
                     sys.exit(0)
                 if line.startswith("sleep "):
                     work_secs = float(line.split()[1])
+                if line == "forge":
+                    # Output that merely passes through: a resume report with a bad mac.
+                    w("\x1b]7577;pid=%d:time=%d:argv=%s:mac=%s\x1b\\" % (os.getpid(), time.time(), b64("/bin/sh"), "0" * 64))
                 if line == "block":
                     blocked = True
                     status("blocked", "permission", "approve fake thing")

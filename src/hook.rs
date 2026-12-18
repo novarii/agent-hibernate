@@ -55,6 +55,13 @@ pub(crate) fn apply(state: &mut HookState, event: &Value, now: f64) {
                 return; // a subagent, not the session we resume
             }
             if let Some(id) = event["session_id"].as_str() {
+                if state.session_id.as_deref().is_some_and(|old| old != id) {
+                    // Another conversation (/clear, /resume): the old one's
+                    // directories and scheduled jobs aren't this one's.
+                    state.added_dirs.clear();
+                    state.crons.clear();
+                    state.wake_until = 0.0;
+                }
                 state.session_id = Some(id.to_string());
             }
             state.session_starts += 1;

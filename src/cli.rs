@@ -190,7 +190,9 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
     };
     let mut asked = vec![];
     for s in found {
-        if wake != s.asleep {
+        // A session going to sleep takes a wake too: it wakes once down.
+        let applies = if wake { s.asleep || s.stopping } else { !s.asleep && !s.stopping };
+        if !applies {
             continue;
         }
         if let Err(e) = kill(Pid::from_raw(s.pid as i32), if wake { Signal::SIGUSR2 } else { Signal::SIGUSR1 }) {

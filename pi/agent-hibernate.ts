@@ -132,7 +132,15 @@ function title(ctx: any): string | undefined {
 function fromContext(ctx: any) {
   try {
     const sm = ctx.sessionManager;
-    state.session_id = sm.getSessionId();
+    const id = sm.getSessionId();
+    if (id !== state.session_id) {
+      // Another session: what was read of the editor and queue was the old one's.
+      state.draft = false;
+      state.draft_text = "";
+      state.polled_at = 0;
+      state.pending = false;
+    }
+    state.session_id = id;
     state.session_file = sm.getSessionFile();
     state.cwd = sm.getCwd?.() ?? ctx.cwd;
   } catch {}

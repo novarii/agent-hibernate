@@ -19,6 +19,8 @@ use crate::state::{runtime_dir, write_atomic};
 
 pub const OUT_ENV: &str = "AGENT_HIBERNATE_DRAFT_OUT";
 pub const IN_ENV: &str = "AGENT_HIBERNATE_DRAFT_IN";
+/// The conversation a draft belongs to: the mod puts it back only there.
+pub const SESSION_ENV: &str = "AGENT_HIBERNATE_DRAFT_SESSION";
 
 const MOD_FILES: &[(&str, &str)] = &[
     (".claude-plugin/plugin.json", include_str!("../claude-mod/.claude-plugin/plugin.json")),

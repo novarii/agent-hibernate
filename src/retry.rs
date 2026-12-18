@@ -55,7 +55,12 @@ pub fn spawn_now(cmd: &mut Command) -> io::Result<Child> {
 }
 
 /// Exec, retrying while the binary looks mid-install. Returns only on failure.
+/// What it runs replaces us as the terminal's first process, so it gets the
+/// terminal's resume token back.
 pub fn exec(cmd: &mut Command) -> io::Error {
+    if let Some(token) = crate::proto::outer_token() {
+        cmd.env(crate::proto::TOKEN_ENV, token);
+    }
     let start = Instant::now();
     loop {
         #[allow(clippy::disallowed_methods)]
