@@ -119,10 +119,6 @@ def asleep(s):
     return s["asleep"]
 
 
-def awake(s):
-    return not s["asleep"]
-
-
 def held(text):
     return lambda s: not s["asleep"] and text in (s.get("held_by") or "")
 

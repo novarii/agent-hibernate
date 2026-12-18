@@ -74,6 +74,12 @@ fn herdr_json(args: &[&str]) -> Result<Value> {
     Ok(v["result"].clone())
 }
 
+/// A pane's shell pid and foreground processes.
+fn process_info(pane: &str) -> Result<(Option<u64>, Vec<Value>)> {
+    let info = &herdr_json(&["pane", "process-info", "--pane", pane])?["process_info"];
+    Ok((info["shell_pid"].as_u64(), info["foreground_processes"].as_array().cloned().unwrap_or_default()))
+}
+
 fn pane_text(pane: &str) -> String {
     herdr(&["pane", "read", pane, "--source", "visible"]).unwrap_or_default().replace("\r\n", "\n")
 }
@@ -199,11 +205,10 @@ fn check(agent: &Value, later: bool) -> Verdict {
     let Some(session_id) = agent["agent_session"]["value"].as_str().map(str::to_string) else {
         return Verdict::Skip("no session id yet".into());
     };
-    let info = match herdr_json(&["pane", "process-info", "--pane", &pane]) {
-        Ok(v) => v["process_info"].clone(),
+    let (shell_pid, procs) = match process_info(&pane) {
+        Ok(info) => info,
         Err(e) => return Verdict::Skip(format!("{e:#}")),
     };
-    let procs = info["foreground_processes"].as_array().cloned().unwrap_or_default();
     if procs.iter().any(is_wrapper) {
         return Verdict::Skip("already hibernating".into());
     }
@@ -212,7 +217,7 @@ fn check(agent: &Value, later: bool) -> Verdict {
         return Verdict::Skip("unexpected foreground processes".into());
     };
     let pid = proc_["pid"].as_u64().unwrap_or(0);
-    if info["shell_pid"].as_u64().is_none() || ppid(pid) != info["shell_pid"].as_u64() {
+    if shell_pid.is_none() || ppid(pid) != shell_pid {
         return Verdict::Skip("claude is not running directly under the pane's shell".into());
     }
     // Claude's own record follows the agents panel switching conversations.
@@ -332,15 +337,7 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
         bail!("claude did not exit on SIGTERM; left it running");
     }
     // Only type the relaunch once the shell itself is back in the foreground.
-    let shell_back = wait_until(Duration::from_secs(10), || {
-        herdr_json(&["pane", "process-info", "--pane", &p.pane])
-            .map(|v| {
-                let info = &v["process_info"];
-                let fg = info["foreground_processes"].as_array().cloned().unwrap_or_default();
-                fg.len() == 1 && fg[0]["pid"].as_u64() == info["shell_pid"].as_u64()
-            })
-            .unwrap_or(false)
-    });
+    let shell_back = wait_until(Duration::from_secs(10), || process_info(&p.pane).is_ok_and(|(shell, fg)| fg.len() == 1 && fg[0]["pid"].as_u64() == shell));
     if !shell_back {
         bail!("the shell did not come back after claude exited; run `claude --resume {}` there", p.session_id);
     }
@@ -354,9 +351,7 @@ fn migrate_one(p: &Plan, shim: &std::path::Path) -> Result<()> {
         bail!("no claude agent after `{cmd}`");
     }
     // Running under the wrapper, on the same conversation.
-    let wrapped = herdr_json(&["pane", "process-info", "--pane", &p.pane])
-        .map(|v| v["process_info"]["foreground_processes"].as_array().is_some_and(|f| f.iter().any(is_wrapper)))
-        .unwrap_or(false);
+    let wrapped = process_info(&p.pane).is_ok_and(|(_, fg)| fg.iter().any(is_wrapper));
     if !wrapped {
         bail!("claude restarted but not under agent-hibernate; check the pane");
     }
