@@ -71,14 +71,18 @@ class Run:
         self.wait_out(b"> ", 10)
         self.pump(t(0.5))
 
-    def wait_for(self, pred, secs, what):
+    def until(self, cond, secs):
+        """Pump output until cond() is true; whether it came true in time."""
         end = time.time() + secs
         while time.time() < end:
             self.pump(0.05)
-            s = self.status()
-            if s and pred(s):
-                return s
-        raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
+            if cond():
+                return True
+        return False
+
+    def wait_for(self, pred, secs, what):
+        if not self.until(lambda: (s := self.status()) and pred(s), secs):
+            raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
 
     def entries(self):
         """(session, pid, text) for every line the agent received."""
@@ -90,18 +94,11 @@ class Run:
         return [e[2] for e in self.entries()]
 
     def wait_texts(self, want, secs, what):
-        end = time.time() + secs
-        while time.time() < end:
-            self.pump(0.05)
-            if self.texts() == want:
-                return
-        raise AssertionError(f"timed out waiting for {what}: {self.entries()}")
+        if not self.until(lambda: self.texts() == want, secs):
+            raise AssertionError(f"timed out waiting for {what}: {self.entries()}")
 
     def wait_out(self, needle, secs):
-        end = time.time() + secs
-        while time.time() < end and needle not in self.out:
-            self.pump(0.05)
-        assert needle in self.out, f"no {needle!r} in output"
+        assert self.until(lambda: needle in self.out, secs), f"no {needle!r} in output"
 
     def session(self):
         return re.findall(rb"session ([0-9a-f-]{36})", self.out)[-1].decode()
@@ -194,9 +191,7 @@ def keys_while_stopping_are_kept():
     r = Run({"FAKE_SLOW_EXIT": "1"})
     r.wait_for(lambda s: s.get("stopping"), 10, "stopping")
     events = r.log + ".events"
-    end = time.time() + 5
-    while not os.path.exists(events) and time.time() < end:
-        r.pump(0.02)
+    r.until(lambda: os.path.exists(events), 5)
     first_pid = open(events).read().split()[1]
     r.send("typed during stop\r", 0)
     r.wait_texts(["typed during stop"], 15, "the keys after the wake")
@@ -309,10 +304,9 @@ def reports_to_the_outer_terminal():
     # The agent's own report passes through too, signed with the wrapper's
     # token, which the outer terminal ignores. The wrapper's is signed with the outer one.
     pat = rb"\x1b\]7577;(pid=(\d+):time=\d+:argv=([^:]*)(?::cwd=[^:]*)?):mac=([0-9a-f]{64})"
-    ours, end = [], time.time() + 10
-    while not ours and time.time() < end:
-        r.pump(0.05)
-        ours = [m for m in re.finditer(pat, r.out) if hashlib.sha256(m.group(1) + b":" + token.encode()).hexdigest().encode() == m.group(4)]
+    signed = lambda: [m for m in re.finditer(pat, r.out) if hashlib.sha256(m.group(1) + b":" + token.encode()).hexdigest().encode() == m.group(4)]
+    r.until(signed, 10)
+    ours = signed()
     assert len(ours) == 1, f"{len(ours)} reports signed with the outer token"
     m = ours[0]
     assert int(m.group(2)) == r.pid, (m.group(2), r.pid)
@@ -322,10 +316,7 @@ def reports_to_the_outer_terminal():
     # The agent got our token, not the outer one.
     assert token.encode() not in r.out, "token leaked"
     r.send("quit\r", 0)
-    end = time.time() + 5
-    while not re.search(rb"\x1b\]7577;pid=\d+:time=\d+:clear=1:mac=", r.out) and time.time() < end:
-        r.pump(0.05)
-    assert re.search(rb"\x1b\]7577;pid=\d+:time=\d+:clear=1:mac=", r.out), "no clear on quit"
+    assert r.until(lambda: re.search(rb"\x1b\]7577;pid=\d+:time=\d+:clear=1:mac=", r.out), 5), "no clear on quit"
     r.stop()
 
 
@@ -353,7 +344,7 @@ SCENARIOS = [sleeps_and_wakes_with_keys, working_holds_it_awake, blocked_holds_i
 
 
 def run_one(name):
-    sc = next(s for s in SCENARIOS if s.__name__ == name)
+    sc = globals()[name]
     start = time.time()
     try:
         sc()
