@@ -148,7 +148,8 @@ pub fn find_real(name: &str, cfg: &Config, wait: Wait) -> Option<PathBuf> {
             &[".local/bin/pi", ".npm-global/bin/pi", ".local/share/fnm/aliases/default/bin/pi", ".bun/bin/pi"],
             &["/usr/local/bin/pi", "/opt/homebrew/bin/pi", "/usr/bin/pi"],
         ),
-        _ => (&cfg.real_agy, &[".local/bin/agy"], &["/usr/local/bin/agy", "/opt/homebrew/bin/agy"]),
+        "agy" => (&cfg.real_agy, &[".local/bin/agy"], &["/usr/local/bin/agy", "/opt/homebrew/bin/agy"]),
+        _ => unreachable!("no real program named {name}"),
     };
     let once = || find_real_once(name, configured.as_deref(), home_rel, absolute);
     match wait {

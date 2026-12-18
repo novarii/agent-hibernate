@@ -56,7 +56,8 @@ fn shim(name: &str, args: Vec<String>) -> anyhow::Result<i32> {
     let (kind, wrap) = match name {
         "claude" => (session::Agent::Claude, args::wants_wrapping(&args)),
         "pi" => (session::Agent::Pi, pi::wants_wrapping(&args)),
-        _ => (session::Agent::Agy, agy::wants_wrapping(&args)),
+        "agy" => (session::Agent::Agy, agy::wants_wrapping(&args)),
+        _ => unreachable!("shim for {name}"),
     };
     if !wrap {
         let err = retry::exec(std::process::Command::new(&real).arg0(name).args(&args));
@@ -85,11 +86,12 @@ fn wrap(args: Vec<String>) -> anyhow::Result<i32> {
 
 /// Exec the real agent with arguments as given; only for shim names.
 fn passthrough(invoked_as: &str, args: &[std::ffi::OsString]) -> i32 {
+    let cfg = state::Config::load();
     if !matches!(invoked_as, "claude" | "pi" | "agy") {
         eprintln!("agent-hibernate: arguments must be UTF-8");
         return 2;
     }
-    let Some(real) = args::find_real(invoked_as, &state::Config::load(), args::Wait::ForUpdate) else {
+    let Some(real) = args::find_real(invoked_as, &cfg, args::Wait::ForUpdate) else {
         eprintln!("agent-hibernate: real `{invoked_as}` not found");
         return 127;
     };
