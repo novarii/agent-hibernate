@@ -2134,13 +2134,7 @@ impl Session {
         }
         // Nothing to bring it back with: stop here, before the costly part.
         if !self.can_resume() {
-            self.status.held_by = Some("nothing to resume it with".into());
-            if forced {
-                self.status.refused = Some((now(), "nothing to resume it with".into()));
-            }
-            self.draft = None;
-            self.status.save();
-            return;
+            return self.call_off("nothing to resume it with".into(), forced);
         }
         let Some((leader, agent)) = self.child().map(|c| (c.leader, c.agent)) else { return };
         let rss = |p: Pid| crate::state::rss_kb(p.as_raw() as u32);
@@ -2151,13 +2145,7 @@ impl Session {
         let why = self.held_by().or_else(|| (!self.can_resume()).then(|| "nothing to resume it with".to_string()));
         if let Some(why) = why {
             log(&format!("sleep called off: {why}"));
-            if forced {
-                self.status.refused = Some((now(), why.clone()));
-            }
-            self.status.held_by = Some(why);
-            self.draft = None;
-            self.status.save();
-            return;
+            return self.call_off(why, forced);
         }
         // The draft as it stands now, after that last look.
         self.draft = self.draft_to_keep();
@@ -2170,6 +2158,16 @@ impl Session {
             }
             other => self.phase = other,
         }
+    }
+
+    /// Not going to sleep after all: say why, and drop the draft taken for it.
+    fn call_off(&mut self, why: String, forced: bool) {
+        if forced {
+            self.status.refused = Some((now(), why.clone()));
+        }
+        self.status.held_by = Some(why);
+        self.draft = None;
+        self.status.save();
     }
 
     /// The draft to sleep with, if sleeping with one is on.
