@@ -71,18 +71,23 @@ class Run:
         self.wait_out(b"> ", 10)
         self.pump(t(0.5))
 
-    def until(self, cond, secs):
-        """Pump output until cond() is true; whether it came true in time."""
+    def until(self, cond, secs, step=0.05):
+        """Pump output until cond() is true; its last result (falsy on a timeout).
+        Checked before each pump, and once more at the deadline."""
         end = time.time() + secs
         while time.time() < end:
-            self.pump(0.05)
-            if cond():
-                return True
-        return False
+            got = cond()
+            if got:
+                return got
+            self.pump(step)
+        return cond()
 
     def wait_for(self, pred, secs, what):
-        if not self.until(lambda: (s := self.status()) and pred(s), secs):
+        """The status once pred holds for it."""
+        s = self.until(lambda: (s := self.status()) and pred(s) and s, secs)
+        if not s:
             raise AssertionError(f"timed out waiting for {what}; status {self.status()}")
+        return s
 
     def entries(self):
         """(session, pid, text) for every line the agent received."""
@@ -98,7 +103,8 @@ class Run:
             raise AssertionError(f"timed out waiting for {what}: {self.entries()}")
 
     def wait_out(self, needle, secs):
-        assert self.until(lambda: needle in self.out, secs), f"no {needle!r} in output"
+        found = self.until(lambda: needle in self.out, secs)
+        assert found, f"no {needle!r} in output"
 
     def session(self):
         return re.findall(rb"session ([0-9a-f-]{36})", self.out)[-1].decode()
@@ -187,7 +193,7 @@ def keys_while_stopping_are_kept():
     r = Run({"FAKE_SLOW_EXIT": "1"})
     r.wait_for(lambda s: s.get("stopping"), 10, "stopping")
     events = r.log + ".events"
-    r.until(lambda: os.path.exists(events), 5)
+    r.until(lambda: os.path.exists(events), 5, step=0.02)
     first_pid = open(events).read().split()[1]
     r.send("typed during stop\r", 0)
     r.wait_texts(["typed during stop"], 15, "the keys after the wake")
@@ -312,7 +318,8 @@ def reports_to_the_outer_terminal():
     # The agent got our token, not the outer one.
     assert token.encode() not in r.out, "token leaked"
     r.send("quit\r", 0)
-    assert r.until(lambda: re.search(rb"\x1b\]7577;pid=\d+:time=\d+:clear=1:mac=", r.out), 5), "no clear on quit"
+    cleared = r.until(lambda: re.search(rb"\x1b\]7577;pid=\d+:time=\d+:clear=1:mac=", r.out), 5)
+    assert cleared, "no clear on quit"
     r.stop()
 
 
@@ -340,7 +347,7 @@ SCENARIOS = [sleeps_and_wakes_with_keys, working_holds_it_awake, blocked_holds_i
 
 
 def run_one(name):
-    sc = globals()[name]
+    sc = next(s for s in SCENARIOS if s.__name__ == name)
     start = time.time()
     try:
         sc()
