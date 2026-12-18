@@ -18,9 +18,12 @@ fn detached(mut cmd: Command) {
     });
 }
 
+pub fn bin() -> String {
+    std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into())
+}
+
 fn herdr(args: &[&str]) {
-    let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into());
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(bin());
     cmd.args(args);
     detached(cmd);
 }
@@ -30,10 +33,7 @@ pub fn notify(title: &str, body: &str) {
     if std::env::var_os("HERDR_PLUGIN_ID").is_none() {
         return;
     }
-    let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into());
-    let mut cmd = Command::new(bin);
-    cmd.args(["notification", "show", title, "--body", body]);
-    detached(cmd);
+    herdr(&["notification", "show", title, "--body", body]);
 }
 
 /// herdr-core (`hc`, used by the Herdr app): a terminal label the sidebar reads.

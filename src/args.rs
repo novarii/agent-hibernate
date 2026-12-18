@@ -3,6 +3,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::state::Config;
+
 const SUBCOMMANDS: &[&str] = &[
     "accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp", "plugin", "plugins", "purge",
     "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update", "upgrade",
@@ -35,8 +37,8 @@ pub fn shell_quote(s: &str) -> String {
 
 /// Only interactive TTY sessions are wrapped; everything else execs claude.
 pub fn wants_wrapping(args: &[String]) -> bool {
-    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
-    tty && !args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str()))
+    tty()
+        && !args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str()))
         && !args.iter().any(|a| NON_INTERACTIVE.contains(&a.split_once('=').map_or(a.as_str(), |(n, _)| n)))
 }
 
@@ -118,32 +120,9 @@ fn is_executable(p: &Path) -> bool {
     p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The real claude: config, then PATH (skipping anything that resolves to
-/// us), then well-known install locations.
-pub fn find_real_claude(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
-    find_real(
-        wait,
-        "claude",
-        configured,
-        &[".local/bin/claude", ".claude/local/claude", ".local/share/fnm/aliases/default/bin/claude"],
-        &["/usr/local/bin/claude", "/opt/homebrew/bin/claude"],
-    )
-}
-
-/// The real pi, found the same way.
-pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
-    find_real(
-        wait,
-        "pi",
-        configured,
-        &[".local/bin/pi", ".npm-global/bin/pi", ".local/share/fnm/aliases/default/bin/pi", ".bun/bin/pi"],
-        &["/usr/local/bin/pi", "/opt/homebrew/bin/pi", "/usr/bin/pi"],
-    )
-}
-
-/// The real agy, found the same way.
-pub fn find_real_agy(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
-    find_real(wait, "agy", configured, &[".local/bin/agy"], &["/usr/local/bin/agy", "/opt/homebrew/bin/agy"])
+/// Standard input and output are both a terminal.
+pub fn tty() -> bool {
+    unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 }
 }
 
 /// Whether a lookup waits out a self-update in progress (see retry.rs).
@@ -155,10 +134,26 @@ pub enum Wait {
     No,
 }
 
-fn find_real(wait: Wait, name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
+/// The real `claude`, `pi` or `agy`: config, then PATH (skipping anything
+/// that resolves to us), then well-known install locations.
+pub fn find_real(name: &str, cfg: &Config, wait: Wait) -> Option<PathBuf> {
+    let (configured, home_rel, absolute): (_, &[&str], &[&str]) = match name {
+        "claude" => (
+            &cfg.real_claude,
+            &[".local/bin/claude", ".claude/local/claude", ".local/share/fnm/aliases/default/bin/claude"],
+            &["/usr/local/bin/claude", "/opt/homebrew/bin/claude"],
+        ),
+        "pi" => (
+            &cfg.real_pi,
+            &[".local/bin/pi", ".npm-global/bin/pi", ".local/share/fnm/aliases/default/bin/pi", ".bun/bin/pi"],
+            &["/usr/local/bin/pi", "/opt/homebrew/bin/pi", "/usr/bin/pi"],
+        ),
+        _ => (&cfg.real_agy, &[".local/bin/agy"], &["/usr/local/bin/agy", "/opt/homebrew/bin/agy"]),
+    };
+    let once = || find_real_once(name, configured.as_deref(), home_rel, absolute);
     match wait {
-        Wait::ForUpdate => crate::retry::until_found(|| find_real_once(name, configured, home_rel, absolute)),
-        Wait::No => find_real_once(name, configured, home_rel, absolute),
+        Wait::ForUpdate => crate::retry::until_found(once),
+        Wait::No => once(),
     }
 }
 
@@ -173,7 +168,7 @@ fn find_real_once(name: &str, configured: Option<&str>, home_rel: &[&str], absol
     // two wrappers could otherwise pick each other.
     let not_me = |p: &Path| {
         let real = p.canonicalize().ok();
-        let named = real.as_ref().and_then(|r| r.file_name()).is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME);
+        let named = real.as_ref().and_then(|r| r.file_name()).is_some_and(crate::state::our_name);
         is_executable(p) && real != me && !named
     };
     if let Some(c) = configured.map(PathBuf::from).filter(|p| not_me(p)) {

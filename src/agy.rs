@@ -48,8 +48,7 @@ fn flag(arg: &str) -> Option<(&str, Option<&str>)> {
 
 /// Only interactive TTY sessions on this machine can be resumed.
 pub fn wants_wrapping(args: &[String]) -> bool {
-    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
-    if !tty || args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
+    if !crate::args::tty() || args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
         return false;
     }
     let mut i = 0;

@@ -695,15 +695,6 @@ fn winsize() -> Winsize {
     ws
 }
 
-fn rss_kb(pid: Pid) -> u64 {
-    Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
-}
-
 fn child_of(parent: Pid) -> Option<Pid> {
     let o = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().ok()?;
     String::from_utf8_lossy(&o.stdout).lines().find_map(|l| {
@@ -2172,7 +2163,8 @@ impl Session {
             return;
         }
         let Some((leader, agent)) = self.child().map(|c| (c.leader, c.agent)) else { return };
-        self.status.freed_kb = rss_kb(leader) + agent.map(rss_kb).unwrap_or(0);
+        let rss = |p: Pid| crate::state::rss_kb(p.as_raw() as u32);
+        self.status.freed_kb = rss(leader) + agent.map(rss).unwrap_or(0);
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
         self.pump_output();

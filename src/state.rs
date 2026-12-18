@@ -25,6 +25,17 @@ fn home() -> PathBuf {
 /// binary keep running under it, and its config, shims and env vars carry over.
 pub const LEGACY_NAME: &str = "claude-hibernate";
 
+/// A program file name that is this program, under either name.
+pub fn our_name(n: impl AsRef<std::ffi::OsStr>) -> bool {
+    let n = n.as_ref();
+    n == "agent-hibernate" || n == LEGACY_NAME
+}
+
+/// A command line that runs this program, under either name.
+pub fn mentions_us(s: &str) -> bool {
+    s.contains("agent-hibernate") || s.contains(LEGACY_NAME)
+}
+
 /// `AGENT_HIBERNATE_<suffix>`, falling back to the pre-rename `CLAUDE_HIBERNATE_<suffix>`.
 pub fn env(suffix: &str) -> Option<String> {
     std::env::var(format!("AGENT_HIBERNATE_{suffix}")).or_else(|_| std::env::var(format!("CLAUDE_HIBERNATE_{suffix}"))).ok()
@@ -321,6 +332,16 @@ impl Status {
     }
 }
 
+/// A process's resident memory, in KB; 0 when it can't be read.
+pub fn rss_kb(pid: u32) -> u64 {
+    std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// When a process started, from `ps -o etime=` (`[[dd-]hh:]mm:ss`).
 pub fn process_started(pid: u32) -> Option<f64> {
     let o = std::process::Command::new("ps").args(["-o", "etime=", "-p", &pid.to_string()]).output().ok()?;
@@ -350,15 +371,14 @@ fn is_wrapper_pid(pid: u32) -> bool {
     let comm = String::from_utf8_lossy(&o.stdout);
     let base = comm.trim().rsplit('/').next().unwrap_or("");
     if std::path::Path::new(&format!("/proc/{pid}/exe")).exists() {
-        return exe_is_ours(pid); // Linux: the binary itself decides
+        return exe_is_ours(pid.into()); // Linux: the binary itself decides
     }
     // macOS: started through a shim, the wrapper is named after the agent,
     // like the real agent is. A wrapper has a `__pty-leader` child (awake),
     // or no agent child at all (asleep); a real agent has neither marker.
     match base {
-        "agent-hibernate" | "claude-hibernate" => true,
         "claude" | "pi" | "agy" => wrapper_by_children(pid),
-        _ => false,
+        _ => our_name(base),
     }
 }
 
@@ -377,11 +397,13 @@ fn wrapper_by_children(pid: u32) -> bool {
     kids.iter().any(|a| a.contains("__pty-leader")) || kids.iter().all(|a| a.contains(" -p ") && a.contains("/compact"))
 }
 
-fn exe_is_ours(pid: u32) -> bool {
+/// Linux: the process runs this program, under either name. After an
+/// upgrade the old binary shows as "agent-hibernate (deleted)".
+pub fn exe_is_ours(pid: u64) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
-        .and_then(|e| e.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
-        .is_some_and(|n| n == "agent-hibernate" || n == LEGACY_NAME)
+        .and_then(|e| e.file_name().map(|n| our_name(n.to_string_lossy().trim_end_matches(" (deleted)"))))
+        .unwrap_or(false)
 }
 
 /// Where Claude Code keeps a session's conversation, if it has saved one.

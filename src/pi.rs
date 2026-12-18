@@ -45,8 +45,7 @@ const SESSION_RESTORED: &[&str] = &["--model", "--provider", "--thinking"];
 
 /// Only interactive TTY sessions that are saved can be resumed.
 pub fn wants_wrapping(args: &[String]) -> bool {
-    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
-    if !tty || args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
+    if !crate::args::tty() || args.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
         return false;
     }
     let mut it = args.iter().peekable();

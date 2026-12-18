@@ -61,12 +61,8 @@ fn parse(args: &[String]) -> Result<Opts> {
 
 // ---------------------------------------------------------------- herdr calls
 
-fn herdr_bin() -> String {
-    std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into())
-}
-
 fn herdr(args: &[&str]) -> Result<String> {
-    let out = Command::new(herdr_bin()).args(args).stdin(Stdio::null()).output().context("running herdr")?;
+    let out = Command::new(crate::herdr::bin()).args(args).stdin(Stdio::null()).output().context("running herdr")?;
     if !out.status.success() {
         bail!("herdr {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -99,19 +95,15 @@ fn is_wrapper(p: &Value) -> bool {
     let argv: Vec<&str> = p["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let argv0 = argv.first().copied().unwrap_or("");
     let base = argv0.rsplit('/').next().unwrap_or("");
-    let ours = |s: &str| s.contains("agent-hibernate") || s.contains(crate::state::LEGACY_NAME);
-    if base.starts_with("python") || argv.iter().any(|a| ours(a)) {
+    if base.starts_with("python") || argv.iter().any(|a| crate::state::mentions_us(a)) {
         return true;
     }
     // Started as plain `claude` through the shim (no /proc on macOS to ask).
-    if p["pid"].as_u64().is_some_and(|pid| crate::state::Status::load_all().iter().any(|s| u64::from(s.pid) == pid)) {
+    let pid = p["pid"].as_u64();
+    if pid.is_some_and(|pid| crate::state::Status::load_all().iter().any(|s| u64::from(s.pid) == pid)) {
         return true;
     }
-    // After an upgrade the old binary shows as "agent-hibernate (deleted)".
-    let named = |n: &str| n == "agent-hibernate" || n == crate::state::LEGACY_NAME;
-    let exe = p["pid"].as_u64().and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
-    exe.is_some_and(|e| e.file_name().is_some_and(|n| named(n.to_string_lossy().trim_end_matches(" (deleted)"))))
-        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(|n| named(&n.to_string_lossy())))
+    pid.is_some_and(crate::state::exe_is_ours) || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(crate::state::our_name))
 }
 
 fn is_claude(p: &Value) -> bool {
@@ -120,25 +112,6 @@ fn is_claude(p: &Value) -> bool {
 }
 
 // ---------------------------------------------------------------- transcript timers
-
-/// Seconds since the epoch for an ISO-8601 UTC timestamp ("2026-10-23T06:34:50.396Z").
-fn iso_epoch(ts: &str) -> Option<f64> {
-    let (date, time) = ts.split_once('T')?;
-    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
-    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let time = time.trim_end_matches('Z');
-    let mut t = time.split(':');
-    let (hh, mm) = (t.next()?.parse::<f64>().ok()?, t.next()?.parse::<f64>().ok()?);
-    let ss: f64 = t.next()?.parse().ok()?;
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days as f64 * 86400.0 + hh * 3600.0 + mm * 60.0 + ss)
-}
 
 /// Replay the transcript's ScheduleWakeup / CronCreate / CronDelete calls
 /// through the same rules the live hook uses.
@@ -156,7 +129,7 @@ fn pending_timers(path: &PathBuf) -> Vec<String> {
         if !matches!(ev["type"].as_str(), Some("user" | "assistant")) {
             continue;
         }
-        let at = ev["timestamp"].as_str().and_then(iso_epoch).unwrap_or_else(now);
+        let at = ev["timestamp"].as_str().and_then(crate::compact::parse_time).unwrap_or_else(now);
         let Some(content) = ev["message"]["content"].as_array() else { continue };
         for c in content {
             match c["type"].as_str() {
@@ -564,8 +537,9 @@ mod tests {
 
     #[test]
     fn iso_timestamps() {
-        assert_eq!(iso_epoch("1970-01-01T00:00:00Z"), Some(0.0));
-        assert_eq!(iso_epoch("2026-10-23T06:34:50.5Z"), Some(1792737290.5));
+        use crate::compact::parse_time;
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(parse_time("2026-10-23T06:34:50.5Z"), Some(1792737290.5));
     }
 
     #[test]

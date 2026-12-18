@@ -7,18 +7,9 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-use crate::args::{Wait, find_real_agy, find_real_claude, find_real_pi};
+use crate::args::{Wait, find_real};
 use crate::herdr;
-use crate::state::{Config, Status, config_path, legacy_shim_dir, now, shim_dir};
-
-fn rss_kb(pid: u32) -> u64 {
-    std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
-}
+use crate::state::{Config, Status, config_path, legacy_shim_dir, mentions_us, now, rss_kb, shim_dir};
 
 fn ago(ts: f64) -> String {
     let s = (now() - ts).max(0.0) as u64;
@@ -235,7 +226,7 @@ fn ours_or_missing(path: &std::path::Path) -> bool {
         return false;
     }
     let target = std::fs::read_link(path).ok();
-    let named = target.as_ref().and_then(|t| t.file_name()).is_some_and(|n| n == "agent-hibernate" || n == crate::state::LEGACY_NAME);
+    let named = target.as_ref().and_then(|t| t.file_name()).is_some_and(crate::state::our_name);
     // Pointing at this binary, or at a copy of it that answers as one.
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     named && (path.canonicalize().ok() == me || answers_as_us(path))
@@ -288,11 +279,7 @@ pub fn install(write_rc: bool) -> Result<()> {
             println!("updated    {} -> {}", old.display(), exe.display());
         }
     }
-    let real = [
-        ("claude", find_real_claude(cfg.real_claude.as_deref(), Wait::No)),
-        ("pi", find_real_pi(cfg.real_pi.as_deref(), Wait::No)),
-        ("agy", find_real_agy(cfg.real_agy.as_deref(), Wait::No)),
-    ];
+    let real = ["claude", "pi", "agy"].map(|name| (name, find_real(name, &cfg, Wait::No)));
     if real.iter().all(|(_, r)| r.is_none()) {
         bail!("found none of claude, pi or agy; install one first");
     }
@@ -400,7 +387,6 @@ pub fn unwrapped_claudes() -> Vec<u32> {
         .collect();
     let wrappers: Vec<u32> = Status::load_all().iter().map(|s| s.pid).collect();
     let args_of = |pid: u32| procs.iter().find(|p| p.0 == pid).map_or("", |p| p.3);
-    let ours = |a: &str| a.contains("agent-hibernate") || a.contains(crate::state::LEGACY_NAME);
     procs
         .iter()
         .filter(|&&(pid, ppid, tty, args)| {
@@ -408,8 +394,8 @@ pub fn unwrapped_claudes() -> Vec<u32> {
             argv0.rsplit('/').next() == Some("claude")
                 && !matches!(tty, "?" | "??" | "-") // headless: claude -p from scripts
                 && !args.split_whitespace().any(|a| a == "-p" || a == "--print")
-                && !ours(args)
-                && !ours(args_of(ppid))
+                && !mentions_us(args)
+                && !mentions_us(args_of(ppid))
                 && !wrappers.contains(&pid)
                 && !procs.iter().any(|c| c.1 == pid && c.3.contains("__pty-leader"))
         })

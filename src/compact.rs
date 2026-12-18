@@ -101,20 +101,9 @@ impl Rules {
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
-}
-
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-}
-
 /// Claude's state file, where it caches its feature flags.
 fn claude_json() -> PathBuf {
-    match config_dir() {
-        Some(dir) => dir.join(".claude.json"),
-        None => home().join(".claude.json"),
-    }
+    PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").or_else(|| std::env::var_os("HOME")).unwrap_or_default()).join(".claude.json")
 }
 
 /// Start `claude -p --resume <id> /compact` in the background. Holds a
@@ -227,7 +216,7 @@ pub fn last_cwd(transcript: &Path) -> Option<PathBuf> {
 }
 
 /// "2026-10-27T00:42:18.372Z" as Unix seconds.
-fn parse_time(s: &str) -> Option<f64> {
+pub fn parse_time(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i32>().ok();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = num(0..4)? - 1900;
