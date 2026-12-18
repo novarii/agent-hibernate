@@ -271,6 +271,29 @@ def clear_then_fail_keeps_retry():
     r.stop()
 
 
+def replay_waits_for_a_slow_dialog():
+    # The dialog opens only after a while: the next held line still waits.
+    r = Run()
+    r.wait_for(asleep, 10, "sleep")
+    r.send("slowblock\rnext\r", 0)
+    r.wait_texts(["slowblock"], 10, "the first line")
+    r.pump(1.5)
+    assert r.texts() == ["slowblock"], r.entries()
+    r.send("y", 0)
+    r.wait_texts(["slowblock", "answer:'y'", "next"], 5, "the answer, then the next line")
+    r.stop()
+
+
+def paste_wakes_as_one_paste():
+    # A multi-line paste that wakes it arrives as one paste, not one prompt per line.
+    r = Run()
+    r.wait_for(asleep, 10, "sleep")
+    r.wait_out(b"\x1b[?2004h", 2)  # the sleep screen asks for bracketed paste
+    r.send("\x1b[200~line one\rline two\x1b[201~\r", 0)
+    r.wait_texts(["line one\\nline two"], 10, "one submitted paste")
+    r.stop()
+
+
 def replies_dont_wake():
     r = Run()
     r.wait_for(asleep, 10, "sleep")
@@ -325,7 +348,7 @@ def forged_resume_is_ignored():
 SCENARIOS = [sleeps_and_wakes_with_keys, working_holds_it_awake, blocked_holds_it_awake, no_reports_no_sleep,
              failed_resume_keeps_keys, keys_while_stopping_are_kept, replay_stops_at_a_dialog,
              wrapped_resume_clears, typing_without_enter_holds_wrapped, half_typed_after_wake_holds,
-             clear_then_fail_keeps_retry, replies_dont_wake,
+             clear_then_fail_keeps_retry, replay_waits_for_a_slow_dialog, paste_wakes_as_one_paste, replies_dont_wake,
              reports_to_the_outer_terminal, forged_resume_is_ignored]
 
 

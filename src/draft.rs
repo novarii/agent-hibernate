@@ -63,6 +63,8 @@ pub struct ClaudeReport {
     pub at: f64,
     /// When the draft was put back after a resume (ms); -1 when it failed.
     pub restored: f64,
+    /// The conversation it was read in.
+    pub session: Option<String>,
 }
 
 impl ClaudeReport {

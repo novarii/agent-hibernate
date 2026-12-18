@@ -71,22 +71,35 @@ pub fn wants_wrapping(args: &[String]) -> bool {
 /// model and thinking level the session restores itself. Mirrors the value
 /// rules of pi's argument parser, including extension flags (`--x value`).
 pub fn resume_args(args: &[String]) -> Vec<String> {
-    let has_api_key = args.iter().any(|a| a == "--api-key" || a.starts_with("--api-key="));
+    let has_api_key = groups(args).iter().any(|(n, _)| *n == "--api-key");
+    groups(args)
+        .into_iter()
+        .filter(|(n, _)| n.starts_with('-'))
+        .filter(|(n, _)| !SESSION_FLAGS.contains(n) && (!SESSION_RESTORED.contains(n) || has_api_key)) // --api-key needs --model
+        .flat_map(|(_, g)| g)
+        .collect()
+}
+
+/// A command line as pi reads it: each option with its value (`--x v`, or
+/// `--x=v` as one), prompts and `@file`s on their own, nothing after `--`.
+/// The name of a prompt group is the prompt itself (no leading `-`).
+fn groups(args: &[String]) -> Vec<(&str, Vec<String>)> {
     let mut out = vec![];
     let mut i = 0;
     while i < args.len() {
         let whole = args[i].as_str();
         i += 1;
+        if whole == "--" {
+            break; // everything after is the prompt and files
+        }
         // `--flag=value`: the flag's name decides, and it takes nothing more.
         let (a, inline) = match whole.split_once('=') {
             Some((n, _)) if n.starts_with("--") => (n, true),
             _ => (whole, false),
         };
-        if a == "--" {
-            break; // everything after is the prompt and files
-        }
         if !a.starts_with('-') || a.starts_with('@') {
-            continue; // a prompt or @file
+            out.push((whole, vec![])); // a prompt or @file: not passed on
+            continue;
         }
         let mut group = vec![whole.to_string()];
         let next = args.get(i);
@@ -105,13 +118,10 @@ pub fn resume_args(args: &[String]) -> Vec<String> {
             false
         };
         if takes {
-            group.push(next.unwrap().clone());
+            group.push(next.cloned().unwrap_or_default());
             i += 1;
         }
-        let restored = SESSION_RESTORED.contains(&a) && !has_api_key; // --api-key needs --model
-        if !SESSION_FLAGS.contains(&a) && !restored {
-            out.extend(group);
-        }
+        out.push((a, group));
     }
     out
 }
@@ -138,56 +148,21 @@ pub fn session_args(reported: &[String], have: &[String]) -> Option<Vec<String>>
 /// The value of `flag` in a command, read the way pi's parser reads it: a
 /// flag's value (`--system-prompt "--session=x"`) is never a flag itself.
 fn reported_value(argv: &[String], flag: &str) -> Option<String> {
-    let mut found = None;
-    let mut i = 0;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        i += 1;
-        if a == "--" {
-            break;
-        }
-        if let Some((name, v)) = a.split_once('=').filter(|(n, _)| n.starts_with("--")) {
-            if name == flag {
-                found = Some(v.to_string());
-            }
-            continue;
-        }
-        let next = argv.get(i);
-        let takes = if VALUE_FLAGS.contains(&a) {
-            next.is_some()
-        } else if OPTIONAL_VALUE_FLAGS.contains(&a) {
-            next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
-        } else if BOOL_FLAGS.contains(&a) || !a.starts_with("--") {
-            false
-        } else {
-            next.is_some_and(|v| !v.starts_with('-') && !v.starts_with('@'))
-        };
-        if takes {
-            if a == flag {
-                found = next.cloned();
-            }
-            i += 1;
-        }
-    }
-    found
+    // pi's own report starts with the program name.
+    let args = if argv.first().is_some_and(|a| !a.starts_with('-')) { &argv[1..] } else { argv };
+    groups(args).into_iter().rfind(|(n, _)| *n == flag).and_then(|(_, g)| match g.as_slice() {
+        [whole] => whole.split_once('=').map(|(_, v)| v.to_string()),
+        [_, v] => Some(v.clone()),
+        _ => None,
+    })
 }
 
-/// The user's flags without the session and agent directories: when pi
-/// reports its command, its own say where the session is.
-pub fn without_dirs(args: &[String]) -> Vec<String> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let name = a.split_once('=').map_or(a, |(n, _)| n);
-        if matches!(name, "--session-dir" | "--agent-dir") {
-            i += if a.contains('=') { 1 } else { 2 };
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
+/// The user's flags without the session and agent directories that pi's own
+/// report names: its say where the session is. Others stay.
+pub fn without_dirs(args: &[String], reported: &[String]) -> Vec<String> {
+    let names = ["--session-dir", "--agent-dir"];
+    let replaced: Vec<&str> = names.into_iter().filter(|f| reported_value(reported, f).is_some()).collect();
+    groups(args).into_iter().filter(|(n, _)| n.starts_with('-') && !replaced.contains(n)).flat_map(|(_, g)| g).collect()
 }
 
 /// Whether pi's reported command opens the session its extension shows:
@@ -347,7 +322,11 @@ mod tests {
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/s"])), Some(v(&["--session", "abc"])));
         // The reported directory wins over another the user gave.
         assert_eq!(session_args(&rep, &v(&["--session-dir", "/old"])), Some(v(&["--session-dir", "/s", "--session", "abc"])));
-        assert_eq!(without_dirs(&v(&["--session-dir", "/old", "-e", "x", "--agent-dir=/a"])), v(&["-e", "x"]));
+        assert_eq!(without_dirs(&v(&["--session-dir", "/old", "-e", "x", "--agent-dir=/a"]), &rep), v(&["-e", "x", "--agent-dir=/a"]));
+        // A value that looks like a directory flag is a value: the flag after it stays.
+        let tricky_args = v(&["--system-prompt", "--session-dir=example", "--no-tools"]);
+        assert_eq!(without_dirs(&tricky_args, &rep), tricky_args);
+        assert_eq!(resume_args(&tricky_args), tricky_args);
         // A flag's value is not a flag.
         let tricky = v(&["pi", "--session", "abc", "--system-prompt", "--session=other"]);
         assert!(same_session(&tricky, Some("abc"), None));

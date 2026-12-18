@@ -11,6 +11,11 @@ Supports [Claude Code](https://claude.com/claude-code), [pi](https://pi.dev),
 [agy](https://antigravity.google) (the Antigravity CLI), and any program that
 speaks the two terminal protocols below, on Linux and macOS.
 
+**Beta.** It is used daily on a few machines, but it stops and restarts your
+agents, so expect rough edges. If a wake goes wrong, your conversation is
+still saved by the agent itself; `claude --resume` (or `pi --session`, `agy
+--conversation`) brings it back by hand. Please report what you hit.
+
 ```
   💤  hibernated — Fix flaky auth test
 
@@ -49,8 +54,8 @@ Text you typed but didn't send doesn't keep it awake. It's shown on the sleep
 screen and put back in the prompt on wake.
 
 Waking resumes the same conversation with your original flags and the
-permission mode you last switched to. It takes about as long as
-`claude --resume`, 2–3 seconds.
+permission mode you last switched to, in about a second (as long as the
+agent takes to start).
 
 ## Commands
 
@@ -141,6 +146,12 @@ In herdr, sleeping agents keep their name, show a 💤 label and wake on
   its reports.
 - If a resumed agent isn't back at its prompt within 30 seconds, what you
   typed for it is printed above it rather than sent.
+
+## Development
+
+`./check.sh` runs the lint, unit tests and an end-to-end harness against a
+fake agent (about 15 seconds). `./check.sh live` adds real Claude Code, pi and
+agy sessions run side by side, which needs them installed and logged in.
 
 ## Upgrading from claude-hibernate
 

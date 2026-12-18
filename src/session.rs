@@ -85,6 +85,9 @@ fn recent_input_secs() -> f64 {
 /// Between replayed text and the Enter after it: Claude takes text and Enter
 /// arriving together as a paste, where Enter is a newline.
 const REPLAY_ENTER_GAP: Duration = Duration::from_millis(250);
+/// A report from the Claude mod or pi extension older than this (they write
+/// every few seconds) means they stopped: it vouches for nothing.
+const SIDECAR_FRESH: f64 = 30.0;
 /// Stop reading the terminal while this much waits for the agent.
 const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
@@ -127,7 +130,7 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                     // Cursor position (CSI row;col R) and status (CSI 0 n);
                     // a key with modifiers is CSI 1;mod R (F3), never CSI n;m R
                     // with a row other than 1.
-                    || (fin == b'R' && !params.starts_with(b"1;"))
+                    || (fin == b'R' && !is_modified_f3(params))
                     || (fin == b'n' && !params.is_empty());
                 if !reply {
                     keys.extend_from_slice(&rest[..3 + end]);
@@ -158,19 +161,33 @@ fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (replies, keys, vec![])
 }
 
+/// `CSI 1;<mod> R` with a modifier of 2 to 16 is F3 with Shift, Ctrl or Alt;
+/// any other `CSI <row>;<col> R` is a cursor position report.
+fn is_modified_f3(params: &[u8]) -> bool {
+    params.strip_prefix(b"1;").and_then(|m| std::str::from_utf8(m).ok()).and_then(|m| m.parse::<u8>().ok()).is_some_and(|m| (2..=16).contains(&m))
+}
+
 /// The agent's output without its OSC 7501 query, which the wrapper answers.
 fn strip_status_query(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let (q1, q2) = (b"\x1b]7501;?\x1b\\", b"\x1b]7501;?\x07");
-    if !data.windows(8).any(|w| w == b"\x1b]7501;?") {
+    const HEAD: &[u8] = b"\x1b]7501;";
+    if !data.windows(HEAD.len()).any(|w| w == HEAD) {
         return std::borrow::Cow::Borrowed(data);
     }
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
-        if data[i..].starts_with(q1) {
-            i += q1.len();
-        } else if data[i..].starts_with(q2) {
-            i += q2.len();
+        // `?` with optional spaces around it, then BEL or ST.
+        let query_len = data[i..].strip_prefix(HEAD).and_then(|rest| {
+            let body = rest.iter().position(|b| *b == 0x07 || *b == 0x1b)?;
+            if rest[..body].iter().filter(|b| **b != b' ').eq(b"?".iter()) {
+                let end = if rest[body] == 0x07 { body + 1 } else if rest.get(body + 1) == Some(&b'\\') { body + 2 } else { return None };
+                Some(HEAD.len() + end)
+            } else {
+                None
+            }
+        });
+        if let Some(n) = query_len {
+            i += n;
         } else {
             out.push(data[i]);
             i += 1;
@@ -249,7 +266,12 @@ impl vt100::Callbacks for Cb {
             }
             // Only reports signed with the token are kept: output that merely
             // passes through can't crowd out the agent's own.
-            b"7577" if self.resume_reports.len() < 64 && self.resume.verified(&body) => self.resume_reports.push(body),
+            b"7577" if self.resume.verified(&body) => {
+                if self.resume_reports.len() >= 64 {
+                    self.resume_reports.remove(0); // the newest counts
+                }
+                self.resume_reports.push(body);
+            }
             _ => {}
         }
     }
@@ -329,12 +351,17 @@ struct Child {
     replay_at: Option<Instant>,
     /// The PTY reported end of file: not polled again.
     eof: bool,
+    /// The last read ended in ESC: a reset (ESC c) may finish in the next.
+    esc_carry: bool,
     /// Claude's SessionStart count before this process started: a hook
     /// report about it must come after.
     starts_before: u64,
     /// When replayed text (not an Enter) last went to the agent: typed for
     /// its prompt as far as sleep is concerned (epoch seconds).
     replayed_text_at: f64,
+    /// When the last replay step, an Enter, went in: the next waits for the
+    /// turn it started to end (epoch seconds).
+    entered_at: Option<f64>,
     /// Claude: its session registry entry has been seen; from then on, a
     /// missing entry means the conversation is unknown, not the hook's.
     registry_seen: bool,
@@ -393,10 +420,22 @@ impl Child {
                 break;
             }
             // After an Enter, a dialog may have opened (a permission prompt):
-            // the rest waits until it is answered, never answering it.
+            // the rest waits until it is answered, never answering it. And
+            // until the agent is back at rest from what the Enter sent.
             if self.replay_at.is_some() && self.cb().status.blocked() {
                 break;
             }
+            if let Some(at) = self.entered_at {
+                // The agent has to show it took the Enter (its status moved)
+                // and be back at rest; one that never reports anything for it
+                // gets a moment.
+                let st = &self.cb().status;
+                let answered = st.changed_at >= at || now() - at >= 1.0;
+                if !answered || !st.resting() {
+                    break;
+                }
+            }
+            self.entered_at = None;
             if !ENTERS.contains(&front.as_slice()) {
                 let chunk = self.replay.pop_front().unwrap_or_default();
                 self.queue.extend_from_slice(&chunk);
@@ -413,6 +452,7 @@ impl Child {
             let enter = self.replay.pop_front().unwrap_or_default();
             self.queue.extend_from_slice(&enter);
             self.replay_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+            self.entered_at = Some(now());
         }
         self.flush();
     }
@@ -427,10 +467,19 @@ impl Child {
     }
 }
 
-/// Typed keys as replay chunks: text, then each Enter on its own.
+/// Typed keys as replay chunks: text, then each Enter on its own. A
+/// bracketed paste stays whole, newlines and all: it is one paste, never
+/// several submitted lines.
 fn replay_chunks(data: &[u8]) -> Vec<Vec<u8>> {
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
     let (mut out, mut start, mut i) = (vec![], 0, 0);
     while i < data.len() {
+        if data[i..].starts_with(START) {
+            let end = data[i..].windows(END.len()).position(|w| w == END).map_or(data.len(), |p| i + p + END.len());
+            i = end;
+            continue;
+        }
         let Some(enter) = ENTERS.iter().find(|e| data[i..].starts_with(e)) else {
             i += 1;
             continue;
@@ -548,7 +597,7 @@ pub struct Session {
     outer_sent: Option<proto::Resume>,
     /// Claude's permission mode for the outer report: the transcript's size
     /// when last read, and the mode.
-    outer_mode: std::cell::RefCell<(u64, Option<String>)>,
+    outer_mode: std::cell::RefCell<(String, u64, Option<String>)>,
     /// When a changed outer report goes out even without a pause.
     outer_due: Option<Instant>,
     quit: bool,
@@ -873,9 +922,11 @@ impl Session {
             replay: VecDeque::new(),
             replay_at: None,
             eof: false,
+            esc_carry: false,
             registry_seen: false,
             starts_before: self.hooks().session_starts,
             replayed_text_at: 0.0,
+            entered_at: None,
         })
     }
 
@@ -932,7 +983,7 @@ impl Session {
             // drains. Only while awake: asleep a key must get through to wake
             // it, and waking a dialog may need an answer (keys past the limit
             // are dropped there).
-            let full = self.buffered() > QUEUE_LIMIT && matches!(self.phase, Phase::Awake(_));
+            let full = self.buffered() > QUEUE_LIMIT && matches!(self.phase, Phase::Awake(_) | Phase::Stopping { .. });
             let stdin_flags = if full { PollFlags::empty() } else { PollFlags::POLLIN };
             let mut fds = vec![PollFd::new(stdin(), stdin_flags), PollFd::new(signals.pipe.as_fd(), PollFlags::POLLIN)];
             if let Some((fd, pending)) = master {
@@ -949,13 +1000,14 @@ impl Session {
             if writable && let Some(c) = self.child_mut() {
                 c.flush();
             }
-            self.step_replay();
             if sig_ready {
                 signals.drain();
             }
+            // What the agent said first: a dialog it opened stops the replay.
             if master_ready {
                 self.pump_output();
             }
+            self.step_replay();
             if stdin_ready {
                 let mut buf = std::mem::take(&mut self.buf);
                 let read = nix::unistd::read(0, &mut buf);
@@ -1020,6 +1072,10 @@ impl Session {
             && !c.replay.is_empty()
         {
             c.step_replay(claude);
+            // Replayed keys are typed keys: the agent's reports must catch up.
+            if c.replayed_text_at > self.last_key {
+                self.last_key = c.replayed_text_at;
+            }
         }
     }
 
@@ -1054,7 +1110,12 @@ impl Session {
             // A full reset (RIS) drops every status record, at its place in the
             // stream: reports after it in the same read stand.
             let mut start = 0;
-            for i in 1..chunk.len() {
+            if std::mem::take(&mut child.esc_carry) && chunk.first() == Some(&b'c') {
+                child.parser.process(&chunk[..1]);
+                child.parser.callbacks_mut().status.reset();
+                start = 1;
+            }
+            for i in start.max(1)..chunk.len() {
                 if chunk[i - 1] == 0x1b && chunk[i] == b'c' {
                     child.parser.process(&chunk[start..=i]);
                     child.parser.callbacks_mut().status.reset();
@@ -1062,6 +1123,7 @@ impl Session {
                 }
             }
             child.parser.process(&chunk[start..]);
+            child.esc_carry = chunk.last() == Some(&0x1b);
             // The status query is ours to answer: an outer terminal that takes
             // OSC 7501 must not answer it too.
             let shown = strip_status_query(chunk);
@@ -1070,7 +1132,7 @@ impl Session {
                 None => out(&shown),
             }
             let cb = child.parser.callbacks_mut();
-            if std::mem::take(&mut cb.queried) {
+            if std::mem::take(&mut cb.queried) && child.queue.len() < QUEUE_LIMIT {
                 // Before the outer terminal's reply to the query after it
                 // (DA1), which would say the protocol is unsupported.
                 child.queue.extend_from_slice(proto::STATUS_REPLY);
@@ -1134,6 +1196,7 @@ impl Session {
         // Replies answer the agent's own queries, whatever the phase.
         if !replies.is_empty()
             && let Some(c) = self.child_mut()
+            && c.queue.len() < QUEUE_LIMIT
         {
             c.queue.extend_from_slice(&replies);
             c.flush();
@@ -1163,11 +1226,7 @@ impl Session {
                 c.flush();
             }
             // Going to sleep: they wake it once it's down.
-            Phase::Stopping { keys: k, .. } => {
-                if k.len() < QUEUE_LIMIT {
-                    k.extend_from_slice(&keys);
-                }
-            }
+            Phase::Stopping { keys: k, .. } => k.extend_from_slice(&keys), // reading stops past the limit
             Phase::Waking(w) => {
                 // Held until the agent is at its prompt, even once its screen
                 // shows: a key there would go to whatever it shows first. A
@@ -1177,7 +1236,7 @@ impl Session {
                 // Shown after the reveal with nothing held, it is the user's
                 // to drive (a dialog it doesn't report); keys go to it.
                 let blocked = w.child.cb().status.blocked();
-                if w.revealed && (blocked || (w.held.is_empty() && !draft_pending)) {
+                if w.revealed && (blocked || (w.held.is_empty() && !draft_pending)) && w.child.queue.len() < QUEUE_LIMIT {
                     w.child.queue.extend_from_slice(&keys);
                     w.child.flush();
                     self.last_key = now();
@@ -1194,7 +1253,11 @@ impl Session {
                 }
             }
             Phase::Asleep(a) => {
-                if a.failed > 0 && keys == b"\x03" {
+                if a.failed > 0 && !keys.is_empty() && keys.iter().all(|k| *k == 0x03) {
+                    if keys.len() >= 2 {
+                        self.quit = true;
+                        return;
+                    }
                     // After a failed resume, Ctrl+C twice leaves.
                     if a.ctrl_c_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                         self.quit = true;
@@ -1245,7 +1308,9 @@ impl Session {
         self.pump_output(); // its last words
         match std::mem::replace(&mut self.phase, Phase::Gone) {
             Phase::Awake(_) => {
-                self.user_quit = true;
+                // Ended by a signal (the terminal going away, a shutdown): the
+                // terminal's resume record is still wanted.
+                self.user_quit = code < 128;
                 Some(code)
             }
             // Shown and in the user's hands with nothing held for it: quitting
@@ -1294,6 +1359,8 @@ impl Session {
     /// The agent exited because we asked it to: asleep now. Keys typed while
     /// it went down, or a wake asked for, start a wake at once.
     fn went_down(&mut self, keys: Vec<u8>, wake: bool) {
+        // The modes the agent left on, whatever comes next.
+        out(RESET_MODES.as_bytes());
         let mut asleep = Asleep::new(vec![], 0);
         self.status.stopping = false;
         self.status.asleep = true;
@@ -1475,8 +1542,7 @@ impl Session {
                 log(&format!("revealed after {:.2}s: {}", elapsed.as_secs_f64(), w.child.cb().status.held_by(&self.name).unwrap_or_default()));
             }
         }
-        // Ready and waiting for the draft to go back is not timing out.
-        let timed_out = Instant::now() >= w.deadline && w.ready_since.is_none();
+        let timed_out = Instant::now() >= w.deadline;
         let reveal = blocked || elapsed >= reveal_after();
         // Ready needs a quiet moment, so the prompt is drawn; the deadlines don't.
         let quiet = self.last_output.elapsed() >= READY_QUIET;
@@ -1503,8 +1569,13 @@ impl Session {
             if let Some(d) = &self.draft {
                 // The draft goes back before any held key, so those land after
                 // it. The agent gets a while to do it from when it is ready.
-                let since = *match &mut self.phase {
-                    Phase::Waking(w) => w.ready_since.get_or_insert_with(Instant::now),
+                let since = match &mut self.phase {
+                    Phase::Waking(w) => {
+                        let since = *w.ready_since.get_or_insert_with(Instant::now);
+                        // Waiting for the draft is not timing out, for as long as that takes.
+                        w.deadline = w.deadline.max(since + draft_wait() + scaled(2000));
+                        since
+                    }
                     _ => return,
                 };
                 match self.draft_restored() {
@@ -1554,9 +1625,10 @@ impl Session {
         let mut child = w.child;
         // From here the running agent's resume command is the one that counts.
         if child.cb().resume.reported {
+            self.resume_reporting = true;
             self.resume = child.cb().resume.record.clone();
-        } else if self.kind == Agent::Other {
-            self.resume = None;
+        } else if matches!(self.kind, Agent::Other | Agent::Pi) {
+            self.resume = None; // the old process's word, not this one's
         }
         if at_prompt {
             child.replay.extend(paste);
@@ -1570,6 +1642,8 @@ impl Session {
             // get them back: the outer terminal's scrollback, above the agent.
             let text = typed_preview(&w.held).replace(" ⏎ ", " ");
             let draft = self.draft.take();
+            // Never put back later, into whatever it is on by then.
+            let _ = std::fs::remove_file(draft::in_path(self.me));
             if !text.trim().is_empty() || draft.is_some() {
                 log(&format!("not ready by the timeout; {} held chars and a draft of {} left unsent", text.len(), draft.as_ref().map_or(0, String::len)));
                 let mut note = String::from("\r\n[agent-hibernate] not at the resumed prompt in time; not sent:");
@@ -1643,8 +1717,11 @@ impl Session {
         match self.kind {
             Agent::Claude => {
                 let hooks = self.hooks();
-                if let Some(id) = self.child().and_then(|c| Self::claude_session_id(c, &hooks)) {
-                    self.status.session_id = Some(id);
+                match self.child().map(|c| (Self::claude_session_id(c, &hooks), c.registry_seen)) {
+                    Some((Some(id), _)) => self.status.session_id = Some(id),
+                    // Its own record gone: which conversation is unknown.
+                    Some((None, true)) => self.status.session_id = None,
+                    _ => {}
                 }
             }
             Agent::Pi => {
@@ -1707,11 +1784,11 @@ impl Session {
                 cwd = r.cwd.clone().or(cwd);
             }
             Agent::Pi => {
-                let r = self.resume.as_ref()?;
-                argv.extend(pi::without_dirs(&pi::resume_args(&self.args)));
-                let session = pi::session_args(&r.argv, &argv)?;
-                argv.extend(session);
-                cwd = r.cwd.clone().or(cwd);
+                // The local plan's checks hold here too (relative flags, dirs).
+                let (_, _, flags, plan_cwd) = self.resume_plan()?;
+                self.resume.as_ref()?;
+                argv.extend(flags);
+                cwd = plan_cwd.or(cwd);
             }
             Agent::Claude => {
                 let id = self.status.session_id.clone()?;
@@ -1748,10 +1825,10 @@ impl Session {
     fn claude_mode(&self, transcript: &Path, id: &str) -> Option<String> {
         let size = std::fs::metadata(transcript).map(|m| m.len()).unwrap_or(0);
         let mut cache = self.outer_mode.borrow_mut();
-        if cache.0 != size {
-            *cache = (size, crate::state::last_permission_mode(transcript, id));
+        if cache.0 != id || cache.1 != size {
+            *cache = (id.to_string(), size, crate::state::last_permission_mode(transcript, id));
         }
-        cache.1.clone()
+        cache.2.clone()
     }
 
     /// The conversation agy shows follows /resume and /new: look it up now and
@@ -1788,6 +1865,8 @@ impl Session {
                 self.agy_title_job = Some(rx);
             }
             self.status.session_id = Some(id.clone());
+        } else {
+            self.status.session_id = None; // none open, or several: unknown
         }
     }
 
@@ -1819,8 +1898,11 @@ impl Session {
                 if st.pid != agent.as_raw() as u32 {
                     return Some("pi extension not reporting".into());
                 }
-                if st.polled_at < self.last_key {
+                if st.polled_at < self.last_key || st.polled_at == 0.0 {
                     return Some("typing".into());
+                }
+                if now() - st.polled_at > SIDECAR_FRESH {
+                    return Some("pi editor not reported lately".into());
                 }
                 if let Some(why) = st.held_by(self.cfg.sleep_with_draft) {
                     return Some(why);
@@ -1890,6 +1972,11 @@ impl Session {
         };
         match draft::ClaudeReport::load(&draft::out_path(self.me)) {
             // The mod's view of the prompt box, newer than the last key.
+            // Another conversation's box, or a stale report: not this prompt.
+            Some(r) if r.session.as_deref().is_some_and(|s| Some(s) != self.status.session_id.as_deref()) => {
+                Some("draft report is for another conversation".into())
+            }
+            Some(r) if now() - r.at / 1000.0 > SIDECAR_FRESH => Some("prompt not reported lately".into()),
             Some(r) if r.at / 1000.0 >= self.last_key => {
                 if r.text.trim().is_empty() {
                     None
@@ -2043,8 +2130,6 @@ impl Session {
             }
             return;
         }
-        let Some((leader, agent)) = self.child().map(|c| (c.leader, c.agent)) else { return };
-        self.status.freed_kb = rss_kb(leader) + agent.map(rss_kb).unwrap_or(0);
         self.draft = if self.cfg.sleep_with_draft { self.last_draft(self.child().map(|c| c.parser.screen())) } else { None };
         match self.kind {
             Agent::Agy => {
@@ -2060,6 +2145,18 @@ impl Session {
             }
             Agent::Claude | Agent::Other => {}
         }
+        // Nothing to bring it back with: stop here, before the costly part.
+        if !self.resume_plan().is_some_and(|(_, _, _, cwd)| cwd.is_none_or(|d| d.is_dir())) {
+            self.status.held_by = Some("nothing to resume it with".into());
+            if forced {
+                self.status.refused = Some((now(), "nothing to resume it with".into()));
+            }
+            self.draft = None;
+            self.status.save();
+            return;
+        }
+        let Some((leader, agent)) = self.child().map(|c| (c.leader, c.agent)) else { return };
+        self.status.freed_kb = rss_kb(leader) + agent.map(rss_kb).unwrap_or(0);
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
         self.pump_output();
@@ -2099,6 +2196,8 @@ impl Session {
         s.push_str(RESET_MODES);
         s.push_str("\x1b[2J\x1b[H");
         s.push_str(&format!("\x1b]0;💤 {title}\x07"));
+        // A paste that wakes it arrives marked as one, and is replayed as one.
+        s.push_str("\x1b[?2004h");
         let since = chrono_like(self.status.since);
         let freed = if self.status.freed_kb > 0 { format!(" · freed {} MB", self.status.freed_kb / 1024) } else { String::new() };
         let cols = winsize().ws_col as usize;
@@ -2186,12 +2285,12 @@ impl Session {
                     .filter(|(_, c)| argv.is_empty() || *c == self.cwd)
                     .map(|(f, c)| (vec!["--session".to_string(), f.clone()], Some(c.clone())));
                 let reported = self.resume.as_ref().and_then(|r| {
-                    let cwd = r.cwd.clone().or_else(|| fallback.as_ref().and_then(|f| f.1.clone()));
+                    let cwd = r.cwd.clone().or_else(|| self.pi_resume.as_ref().map(|(_, c)| c.clone()));
                     // Flags typed here, run in another directory: as pi does, no.
                     if !flags.is_empty() && cwd.as_ref().is_some_and(|c| *c != self.cwd) {
                         return None;
                     }
-                    Some((pi::session_args(&r.argv, &pi::without_dirs(&flags))?, cwd))
+                    Some((pi::session_args(&r.argv, &pi::without_dirs(&flags, &r.argv))?, cwd))
                 });
                 // A pi that reports and then clears its command (a session it
                 // can't resume) isn't resumed from the extension's view either.
@@ -2199,8 +2298,8 @@ impl Session {
                     return None;
                 }
                 let (session, cwd) = reported.or(fallback)?;
-                if self.resume.is_some() {
-                    argv = pi::without_dirs(&argv);
+                if let Some(r) = &self.resume {
+                    argv = pi::without_dirs(&argv, &r.argv);
                 }
                 argv.extend(session);
                 Some((self.real.clone(), self.name.clone(), argv, cwd))
@@ -2228,10 +2327,9 @@ impl Session {
             let p = PathBuf::from(name);
             return p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(p);
         }
-        if name == self.name {
-            return Some(self.real.clone());
-        }
-        args::which(name)
+        // A bare name is looked up on PATH, as the protocol says; our own
+        // program if it isn't there (started by path).
+        args::which(name).or_else(|| (name == self.name).then(|| self.real.clone()))
     }
 
     fn wake(&mut self, held: Vec<u8>) {
@@ -2402,7 +2500,7 @@ mod tests {
         // The replies themselves still reach the agent that asked.
         assert_eq!(split_input(b"x\x1b]7501;?\x1b\\y").0, b"\x1b]7501;?\x1b\\");
         // Cursor position and status reports are replies; F3 with a modifier is a key.
-        assert!(keys(b"\x1b[24;1R\x1b[0n").is_empty());
+        assert!(keys(b"\x1b[24;1R\x1b[0n\x1b[1;1R\x1b[1;40R").is_empty());
         assert_eq!(keys(b"\x1b[1;2R"), b"\x1b[1;2R");
         // A reply cut off at the end of a read is held for the next one.
         let (r, k, p) = split_input(b"a\x1b]11;rgb:00");
@@ -2415,6 +2513,9 @@ mod tests {
     fn held_output_loses_its_queries() {
         assert_eq!(strip_queries(b"a\x1b[cb\x1b]11;?\x07c\x1b[?u\x1b[6n\x1b[31md"), b"abc\x1b[31md");
         assert_eq!(&*strip_status_query(b"x\x1b]7501;?\x1b\\y"), b"xy");
+        assert_eq!(&*strip_status_query(b"\x1b]7501;?\x07"), b"");
+        assert_eq!(&*strip_status_query(b"\x1b]7501; ? \x1b\\z"), b"z");
+        assert_eq!(&*strip_status_query(b"\x1b]7501;state=idle\x07"), b"\x1b]7501;state=idle\x07");
     }
 
     #[test]
@@ -2429,6 +2530,8 @@ mod tests {
     fn replay_splits_enters() {
         assert_eq!(replay_chunks(b"hi\rthere\x1b[13u"), vec![b"hi".to_vec(), b"\r".to_vec(), b"there".to_vec(), b"\x1b[13u".to_vec()]);
         assert_eq!(replay_chunks(b"abc"), vec![b"abc".to_vec()]);
+        // A paste is one chunk, its newlines included.
+        assert_eq!(replay_chunks(b"\x1b[200~a\rb\x1b[201~\r"), vec![b"\x1b[200~a\rb\x1b[201~".to_vec(), b"\r".to_vec()]);
     }
 
     #[test]

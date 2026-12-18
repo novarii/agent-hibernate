@@ -205,7 +205,7 @@ export default function (pi: any) {
       poll();
     }
   });
-  pi.on("session_shutdown", (_e: any, ctx: any) => {
+  pi.on("session_shutdown", (e: any, ctx: any) => {
     // The editor as it stands at exit: what the sleep screen shows and the
     // resume puts back.
     try {
@@ -220,7 +220,8 @@ export default function (pi: any) {
     // session switch) without a final update; tool calls end with the run.
     running.jobs.clear();
     running.tools.clear();
-    running.bash.length = 0;
+    // A reload doesn't stop a running `!` command; anything else ends it.
+    if (e?.reason !== "reload") running.bash.length = 0;
     write();
   });
   pi.on("session_info_changed", (_e: any, ctx: any) => {

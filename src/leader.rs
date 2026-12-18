@@ -13,11 +13,15 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, getpid, setpgid, tcsetpgrp};
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+/// A signal that came before the child existed, passed on once it does.
+static EARLY: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward(sig: libc::c_int) {
     let pid = CHILD.load(Ordering::SeqCst);
     if pid > 0 {
         unsafe { libc::kill(pid, sig) };
+    } else {
+        EARLY.store(sig, Ordering::SeqCst);
     }
 }
 
@@ -38,6 +42,11 @@ pub fn run(real: &str, args: &[String]) -> i32 {
             Ok(())
         });
     }
+    for sig in [Signal::SIGTERM, Signal::SIGHUP] {
+        unsafe {
+            let _ = signal(sig, SigHandler::Handler(forward));
+        }
+    }
     let child = match crate::retry::spawn(&mut cmd) {
         Ok(c) => Pid::from_raw(c.id() as i32),
         Err(e) => {
@@ -46,13 +55,12 @@ pub fn run(real: &str, args: &[String]) -> i32 {
         }
     };
     CHILD.store(child.as_raw(), Ordering::SeqCst);
+    let early = EARLY.swap(0, Ordering::SeqCst);
+    if early > 0 {
+        unsafe { libc::kill(child.as_raw(), early) };
+    }
     let _ = setpgid(child, child);
     let _ = tcsetpgrp(stdin, child);
-    for sig in [Signal::SIGTERM, Signal::SIGHUP] {
-        unsafe {
-            let _ = signal(sig, SigHandler::Handler(forward));
-        }
-    }
     loop {
         match waitpid(child, Some(WaitPidFlag::WUNTRACED)) {
             Ok(WaitStatus::Stopped(..)) => {

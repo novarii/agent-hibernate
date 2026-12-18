@@ -87,8 +87,9 @@ fn wrap(args: Vec<String>) -> anyhow::Result<i32> {
         _ => args,
     };
     let (program, rest) = args.split_first().ok_or_else(|| anyhow::anyhow!("usage: agent-hibernate wrap -- <program> [args...]"))?;
-    // Absolute, so a resume in another directory runs the same program.
-    let real = if program.contains('/') { std::fs::canonicalize(program).ok() } else { args::which(program) };
+    // Absolute, so a resume in another directory runs the same program; not
+    // through its symlink, whose name the program may go by.
+    let real = if program.contains('/') { std::path::absolute(program).ok() } else { args::which(program) };
     let real = real.filter(|p| p.is_file()).ok_or_else(|| anyhow::anyhow!("{program} not found"))?;
     let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
     if !tty {
@@ -129,7 +130,8 @@ fn main() {
     };
     let invoked_as = Path::new(&argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
     // The PTY leader passes the token we gave the agent straight through.
-    if rest.first().map(String::as_str) != Some("__pty-leader") {
+    let leader = !matches!(invoked_as, "claude" | "pi" | "agy") && rest.first().map(String::as_str) == Some("__pty-leader");
+    if !leader {
         proto::take_outer_token();
     }
     state::migrate_legacy_config();

@@ -82,6 +82,8 @@ try:
             got += os.read(0, 1024)
     status_on = b"\x1b]7501;?" in got and not os.environ.get("FAKE_NO_STATUS")
     w(f"fake agent, session {session} pid {os.getpid()}\r\n> ")
+    w("\x1b[?2004h")  # takes bracketed paste
+    in_paste = False
     clear_file = os.environ.get("FAKE_CLEAR_FILE")
     report_resume(clear=bool("--session" in args and clear_file and os.path.exists(clear_file)))
     # FAKE_CLEAR_THEN_FAIL: a resumed one that clears its command, then dies.
@@ -103,7 +105,21 @@ try:
         data = os.read(0, 4096)
         if not data:
             break
-        for ch in data.decode(errors="replace"):
+        text = data.decode(errors="replace")
+        # A bracketed paste is text: its newlines don't submit. The markers
+        # become private-use characters that switch paste mode.
+        text = text.replace("\x1b[200~", "\ue000").replace("\x1b[201~", "\ue001")
+        for ch in text:
+            if ch == "\ue000":
+                in_paste = True
+                continue
+            if ch == "\ue001":
+                in_paste = False
+                continue
+            if in_paste:
+                line += "\\n" if ch in "\r\n" else ch
+                w(ch if ch not in "\r\n" else "\u21b5")
+                continue
             if blocked:
                 # The key answers the dialog: logged, so a test sees a misdirected one.
                 blocked = False
@@ -124,6 +140,15 @@ try:
                 if line == "forge":
                     # Output that merely passes through: a resume report with a bad mac.
                     w("\x1b]7577;pid=%d:time=%d:argv=%s:mac=%s\x1b\\" % (os.getpid(), time.time(), b64("/bin/sh"), "0" * 64))
+                if line == "slowblock":
+                    # Working first, the dialog only after a while, as a real one can.
+                    status("working")
+                    time.sleep(0.6)
+                    blocked = True
+                    status("blocked", "permission", "approve fake thing")
+                    line = ""
+                    w("\r\n")
+                    continue
                 if line == "block":
                     blocked = True
                     status("blocked", "permission", "approve fake thing")

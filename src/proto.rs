@@ -143,7 +143,7 @@ impl Statuses {
                 "title" => 256,
                 "app" => 32,
                 "id" => MAX_ID,
-                _ => 128,
+                _ => MAX_STATUS, // unknown keys: only the overall limit
             };
             if k.len() > 16 || v.len() > limit {
                 return StatusEvent::Ignored;

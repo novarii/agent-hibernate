@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 cargo clippy --quiet --all-targets -- -D warnings
-cargo test --quiet 2>&1 | grep -E '^test result|FAILED|panicked' || true
+cargo test --quiet
 cargo build --quiet
 python3 -I tests/harness.py target/debug/agent-hibernate
 if [ "$1" = live ]; then

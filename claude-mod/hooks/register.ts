@@ -30,7 +30,9 @@ async function report($: any, force: boolean) {
   if (!force && box.text === last && now - lastAt < 5000) return
   last = box.text
   lastAt = now
-  await $.fs.write(out, JSON.stringify({ text: box.text, cursor: box.cursor, at: now, restored }))
+  // The conversation the box belongs to: the wrapper keeps a draft only for it.
+  const session = await $.session.id()
+  await $.fs.write(out, JSON.stringify({ text: box.text, cursor: box.cursor, at: now, restored, session }))
 }
 
 /** The prompt box mounts after session.start: try until it takes the draft. */
