@@ -216,7 +216,7 @@ pub fn last_cwd(transcript: &Path) -> Option<PathBuf> {
 }
 
 /// "2026-10-27T00:42:18.372Z" as Unix seconds.
-pub fn parse_time(s: &str) -> Option<f64> {
+fn parse_time(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i32>().ok();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = num(0..4)? - 1900;
