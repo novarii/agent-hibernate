@@ -171,6 +171,11 @@ fn find_real(wait: Wait, name: &str, configured: Option<&str>, home_rel: &[&str]
     }
 }
 
+/// A program on PATH that isn't this binary or a shim leading to it.
+pub fn which(name: &str) -> Option<PathBuf> {
+    find_real_once(name, None, &[], &[])
+}
+
 fn find_real_once(name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     // Not this binary, and not another copy of it (the pre-rename one, say):

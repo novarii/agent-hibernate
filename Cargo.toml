@@ -3,20 +3,22 @@ name = "agent-hibernate"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Free the memory of idle Claude Code sessions; resume them on the first keystroke."
+description = "Free the memory of idle coding agents (Claude Code, pi, agy, any OSC 7501/7577 program); resume them on the first keystroke."
 license = "MIT"
 repository = "https://github.com/novarii/agent-hibernate"
 readme = "README.md"
-keywords = ["claude", "claude-code", "memory", "terminal", "pty"]
+keywords = ["claude-code", "coding-agent", "memory", "terminal", "pty"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 libc = "0.2"
 nix = { version = "0.29", features = ["term", "process", "signal", "poll", "fs", "ioctl"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 signal-hook = "0.3"
 toml = "0.8"
 vt100 = "0.18"

@@ -109,6 +109,24 @@ pub fn resume_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// From the resume command pi reported (OSC 7577: `pi [--agent-dir d]
+/// [--session-dir d] --session <id|file> [its restriction flags]`), what picks
+/// the session: `--session` with its value, and the directories it is found
+/// by unless `have` (the user's flags) names them already.
+pub fn session_args(reported: &[String], have: &[String]) -> Option<Vec<String>> {
+    let value = |flag: &str| reported.iter().position(|a| a == flag).and_then(|i| reported.get(i + 1)).cloned();
+    let mut out = vec![];
+    for flag in ["--agent-dir", "--session-dir"] {
+        if let Some(v) = value(flag)
+            && !have.iter().any(|a| a == flag)
+        {
+            out.extend([flag.to_string(), v]);
+        }
+    }
+    out.extend(["--session".to_string(), value("--session")?]);
+    Some(out)
+}
+
 /// What the extension reports; see pi/agent-hibernate.ts.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -248,6 +266,14 @@ mod tests {
         assert!(PiState { session_file: None, ..idle.clone() }.held_by(false).is_some());
         assert!(PiState { session_file: Some(dir.join("missing").to_string_lossy().into()), ..idle }.held_by(false).is_some());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_from_the_reported_command() {
+        let rep = v(&["pi", "--session-dir", "/s", "--session", "abc", "-e", "/x.ts"]);
+        assert_eq!(session_args(&rep, &[]), Some(v(&["--session-dir", "/s", "--session", "abc"])));
+        assert_eq!(session_args(&rep, &v(&["--session-dir", "/s"])), Some(v(&["--session", "abc"])));
+        assert_eq!(session_args(&v(&["pi"]), &[]), None);
     }
 
     #[test]

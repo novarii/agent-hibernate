@@ -7,8 +7,9 @@ An idle Claude Code session holds about 300 MB of RAM. So does one you left
 open a week ago. agent-hibernate stops idle sessions and resumes them the
 moment you press a key. A sleeping session uses 2 MB.
 
-Supports [Claude Code](https://claude.com/claude-code), [pi](https://pi.dev)
-and [agy](https://antigravity.google) (the Antigravity CLI) on Linux and macOS.
+Supports [Claude Code](https://claude.com/claude-code), [pi](https://pi.dev),
+[agy](https://antigravity.google) (the Antigravity CLI), and any program that
+speaks the two terminal protocols below, on Linux and macOS.
 
 ```
   💤  hibernated — Fix flaky auth test
@@ -35,12 +36,14 @@ Sessions that were already running aren't covered until they restart. Inside
 
 ## When a session sleeps
 
-After 30 minutes with no input or output, unless something would be lost. A
-session stays awake while:
+After 30 minutes idle, and only once the agent itself reports that it is at
+rest. A session stays awake while:
 
-- the agent is working, or a tool call, background shell or subagent is running
-- a permission prompt or other dialog is open
+- the agent reports it is working (a tool call, background shell or subagent
+  included), or waiting on you (a permission prompt, a login)
+- the agent hasn't reported its state at all
 - a `/loop` or cron job is pending, or remote control is on
+- a Claude Code picker or dialog covers the prompt
 
 Text you typed but didn't send doesn't keep it awake. It's shown on the sleep
 screen and put back in the prompt on wake.
@@ -61,6 +64,7 @@ $ agent-hibernate status
 ```
 
 ```
+agent-hibernate wrap -- <program>    any program that speaks both protocols
 agent-hibernate sleep <pid|id|all>   hibernate now
 agent-hibernate wake  <pid|id|all>   resume without switching tabs
 agent-hibernate status --watch       live view
@@ -87,15 +91,27 @@ through. To sleep, it stops the agent and draws the sleep screen. On your
 first keystroke it starts the agent again on the saved session and replays
 what you typed.
 
-Each agent gets its own way to report state, and none of them touch your
-settings:
+The agent tells it what it is doing. Claude Code, pi and agy all report their
+state over [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)
+(idle, working, waiting on you) to a terminal that answers the query, which
+the wrapper does. pi also reports how to resume itself over
+[OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume), and
+the wrapper uses that command. These are generic terminal protocols from
+[Rex](https://www.superlogical.com/rex). A program that speaks both runs under
+`agent-hibernate wrap` with no other support.
 
-- **Claude Code**: hooks passed with `--settings`, a small mod loaded with
-  `--plugin-dir` that saves and restores the prompt, and herdr's
-  [agent-detection rules](https://github.com/herdrdev/herdr) for reading the
-  screen.
-- **pi**: an extension loaded with `-e`.
-- **agy**: its built-in OSC 7501 status reports.
+The protocols don't cover everything, so each agent adds a little, without
+touching your settings:
+
+- **Claude Code**: hooks passed with `--settings` (scheduled `/loop` and cron
+  jobs, the session id) and a small mod loaded with `--plugin-dir` that saves
+  and restores the prompt.
+- **pi**: an extension loaded with `-e` (the draft, queued messages).
+- **agy**: its open conversation and the prompt, read off the screen.
+
+Running inside a terminal that takes OSC 7577 itself, such as Rex, the wrapper
+reports each session's resume command to it, so a restored terminal brings the
+sessions back under the wrapper.
 
 If Claude Code has idle compaction turned on, it compacts a large conversation
 just before the prompt cache expires. A sleeping session can't do that, so
@@ -114,13 +130,11 @@ In herdr, sleeping agents keep their name, show a 💤 label and wake on
   messages don't arrive.
 - Waking restarts MCP servers, so any state they hold in memory is lost.
 - `SessionStart` and `SessionEnd` hooks run on every wake and sleep.
-- A Claude Code dialog that the detection rules don't know yet can look idle
-  until the rules update (they refresh daily). Your typed input is still kept.
 - If a wake fails (say the agent rejects a flag), the session stays asleep,
   shows the error and keeps what you typed. Press a key to retry, or Ctrl+C
   twice to quit.
-- pi's built-in pickers (`/model`, `/resume`) don't hold a session awake.
-  Closing one loses nothing.
+- pi's and agy's built-in pickers (`/model`, `/resume`) report idle and
+  don't hold a session awake. Closing one loses nothing.
 
 ## Upgrading from claude-hibernate
 
@@ -134,5 +148,6 @@ then install the new one as above.
 
 ---
 
-Not affiliated with Anthropic or Google. MIT licensed. Bundles herdr's
-detection rules (Apache-2.0); see [NOTICE](NOTICE).
+Not affiliated with Anthropic, Google or Superlogical. MIT licensed. `migrate`
+uses herdr's [agent-detection rules](https://github.com/herdrdev/herdr)
+(Apache-2.0); see [NOTICE](NOTICE).

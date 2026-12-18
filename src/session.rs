@@ -1,26 +1,30 @@
-//! The wrapper: runs claude on a PTY we own, proxies the terminal, and swaps
-//! claude for a ~2 MB sleep screen when the session has been idle long enough.
+//! The wrapper: runs the agent on a PTY it owns, passes the terminal through,
+//! and swaps the agent for a small sleep screen once the agent itself says it
+//! is at rest and has been for long enough.
 //!
-//!   awake ──idle + guards pass──▶ SIGTERM claude ──exit──▶ asleep
-//!     ▲                                                     │
-//!     └── ready (SessionStart + quiet) ◀── waking ◀── input or SIGUSR2
+//!   Awake ──at rest, idle, nothing held──▶ Stopping ──exit──▶ Asleep
+//!     ▲                                                         │
+//!     └── at its prompt ◀── Waking ◀── a key, or `wake` ────────┘
 //!
-//! Input that wakes the session is held and written to claude once it is
-//! ready, so nothing typed during the resume is lost.
+//! Each phase owns the keys typed while it lasts: Awake writes them to the
+//! agent, Stopping keeps them for the wake that follows, Asleep starts a wake
+//! with them, Waking holds them until the agent is at its prompt. A failed
+//! wake goes back to Asleep with them. Nothing else holds keys.
 //!
-//! pi runs under the same wrapper. Its state comes from the extension in
-//! pi.rs instead of Claude's hooks and screen rules, and it resumes with
-//! `pi --session <file>`.
-//!
-//! agy (the Antigravity CLI) reports its own state over OSC 7501 on the
-//! terminal we own; see agy.rs. It resumes with `agy --conversation=<id>`.
+//! What the agent is doing comes from the agent: OSC 7501 status reports
+//! (Claude Code, pi and agy send them once the wrapper answers their query)
+//! and, from agents that send it, the OSC 7577 resume command (pi, and any
+//! agent run with `agent-hibernate wrap`). See proto.rs. Sleep needs positive
+//! evidence: an agent that hasn't reported stays awake. Per-agent checks
+//! cover what the protocols can't say: Claude's scheduled wake-ups and its
+//! draft (hooks and a Claude Code mod), pi's draft and queued messages (its
+//! extension), agy's open conversation and draft (its screen).
 
-use std::hash::{Hash, Hasher};
-use std::num::NonZeroU16;
+use std::collections::VecDeque;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,28 +39,27 @@ use nix::sys::termios::{self, SetArg, Termios};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
-use crate::state::{Config, HookState, Status, now};
 use crate::pi::{self, PiState};
+use crate::proto::{self, StatusEvent};
+use crate::state::{Config, HookState, Status, now};
 use crate::{agy, args, compact, detect, draft, herdr, hook};
 
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
 nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
 
 const TICK: Duration = Duration::from_millis(1000);
-/// How often to check whether a resuming claude is ready.
+/// How often to check a resuming agent while it starts.
 const WAKE_POLL: Duration = Duration::from_millis(50);
-/// Output must be quiet this long after SessionStart before replaying input.
-const READY_QUIET: Duration = Duration::from_millis(300);
-/// Show claude even though it isn't ready yet, in case it is waiting on a
-/// dialog the detection rules don't know.
+/// Output must be quiet this long before a resumed agent counts as ready.
+const READY_QUIET: Duration = Duration::from_millis(150);
+/// Show the agent even though it isn't ready yet, in case it waits on
+/// something it doesn't report.
 const REVEAL_AFTER: Duration = Duration::from_secs(8);
-/// Give up on replaying held input if claude isn't ready by then.
+/// Stop holding keys for a resumed agent that isn't ready by then.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Screen changes closer together than this are one burst of activity.
-const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// Keys typed this recently always keep a session awake: the agent's own
-/// report of its prompt may not have caught up with them.
+/// report may not have caught up with them.
 const RECENT_INPUT_SECS: f64 = 3.0;
 /// Between replayed text and the Enter after it: Claude takes text and Enter
 /// arriving together as a paste, where Enter is a newline.
@@ -65,83 +68,78 @@ const REPLAY_ENTER_GAP: Duration = Duration::from_millis(250);
 const QUEUE_LIMIT: usize = 1 << 20;
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
-/// Turn off the terminal modes claude may have left on: kitty keyboard,
+/// Turn off the terminal modes an agent may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+/// Enter as a terminal sends it: CR, or kitty-protocol CSI 13 u.
+const ENTERS: &[&[u8]] = &[b"\r", b"\x1b[13u", b"\x1b[13;1u"];
 
-/// Input the terminal generates on its own: focus in and out. It must not
-/// count as a keystroke (or the session wakes when its pane is focused).
-fn without_terminal_reports(data: &[u8]) -> Vec<u8> {
-    // Replies the terminal sends on its own are not keypresses: focus in/out,
-    // light/dark reports (CSI ? 997 ; n n), other CSI ? / CSI > replies
-    // (DSR, DA, DECRQM, kitty keyboard flags), and OSC/DCS/APC strings
-    // (color queries, XTVERSION). A theme change must not wake every session.
-    let mut out = Vec::with_capacity(data.len());
+/// Split what the terminal sent into what it generates on its own (focus
+/// in/out, replies to queries: CSI ? and CSI > reports, OSC/DCS/APC strings)
+/// and the keys the user typed. Replies go to the agent that asked; only
+/// keys count as use or wake a sleeping session (a theme change must not wake
+/// every session).
+fn split_input(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut replies, mut keys) = (vec![], vec![]);
     let mut i = 0;
     while i < data.len() {
         let rest = &data[i..];
-        if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
-            i += 3;
+        let n = if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
+            3
         } else if rest.len() > 2 && rest[0] == 0x1b && rest[1] == b'[' && (rest[2] == b'?' || rest[2] == b'>') {
-            let end = rest[3..].iter().position(|b| (0x40..=0x7e).contains(b));
-            i += end.map_or(rest.len(), |e| 3 + e + 1);
+            rest[3..].iter().position(|b| (0x40..=0x7e).contains(b)).map_or(rest.len(), |e| 3 + e + 1)
         } else if rest.len() > 1 && rest[0] == 0x1b && matches!(rest[1], b']' | b'P' | b'_') {
             let mut j = 2;
             while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
                 j += 1;
             }
-            i += if j >= rest.len() { j } else if rest[j] == 0x07 { j + 1 } else { j + 2 };
+            if j >= rest.len() { j } else if rest[j] == 0x07 { j + 1 } else { j + 2 }
         } else {
-            out.push(data[i]);
+            keys.push(rest[0]);
             i += 1;
-        }
+            continue;
+        };
+        replies.extend_from_slice(&rest[..n]);
+        i += n;
     }
-    out
+    (replies, keys)
 }
 
-#[cfg(test)]
-mod report_tests {
-    use super::without_terminal_reports as f;
-    #[test]
-    fn drops_reports_keeps_keys() {
-        assert!(f(b"\x1b[?997;1n").is_empty());
-        assert!(f(b"\x1b[?997;2n\x1b[I").is_empty());
-        assert!(f(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\").is_empty());
-        assert!(f(b"\x1b]10;rgb:5858/6e6e/7575\x07").is_empty());
-        assert!(f(b"\x1b[?1;2c\x1b[>1;10;0c").is_empty());
-        assert_eq!(f(b"\x1b[?997;1na"), b"a");
-        assert_eq!(f(b"\x1b[A"), b"\x1b[A");
-        assert_eq!(f(b"\r"), b"\r");
-        assert_eq!(f(b"\x1b"), b"\x1b");
-    }
-}
-
-/// Keeps the window title claude sets (OSC 0/2) and the last state agy
-/// reported (OSC 7501); vt100 reports both by callback.
+/// What the agent tells the terminal: its window title, its status records
+/// (OSC 7501) and resume command (OSC 7577). vt100 reports them by callback.
 #[derive(Default)]
-struct TitleCb {
+struct Cb {
     title: String,
-    agy: Option<agy::Report>,
+    status: proto::Statuses,
+    resume: proto::ResumeState,
+    /// The agent asked whether we take OSC 7501; the reply is owed.
+    queried: bool,
+    /// OSC 7577 bodies, checked once the agent's pid is known.
+    resume_reports: Vec<Vec<u8>>,
 }
 
-impl vt100::Callbacks for TitleCb {
+impl vt100::Callbacks for Cb {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if let Some(r) = agy::Report::parse(params) {
-            self.agy = Some(r);
+        let Some((code, rest)) = params.split_first() else { return };
+        let body = rest.join(&b";"[..]);
+        match *code {
+            b"7501" => {
+                if self.status.apply(&body) == StatusEvent::Query {
+                    self.queried = true;
+                }
+            }
+            b"7577" if self.resume_reports.len() < 16 => self.resume_reports.push(body),
+            _ => {}
         }
     }
 }
 
-fn nz(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
-}
-
-fn new_parser(ws: &Winsize) -> vt100::Parser<TitleCb> {
-    vt100::Parser::new_with_callbacks(nz(ws.ws_row), nz(ws.ws_col), 0, TitleCb::default())
+fn nz(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n).unwrap_or(std::num::NonZeroU16::MIN)
 }
 
 /// The program the wrapper runs.
@@ -150,16 +148,9 @@ pub enum Agent {
     Claude,
     Pi,
     Agy,
-}
-
-impl Agent {
-    pub fn name(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Pi => "pi",
-            Agent::Agy => "agy",
-        }
-    }
+    /// Any program that reports its state (OSC 7501) and resume command
+    /// (OSC 7577): `agent-hibernate wrap -- <program>`.
+    Other,
 }
 
 struct Signals {
@@ -204,37 +195,169 @@ fn take(f: &AtomicBool) -> bool {
     f.swap(false, Ordering::SeqCst)
 }
 
+/// A running agent: the PTY leader we started, the agent beneath it, the
+/// PTY, what the agent has drawn and reported, and bytes on their way to it.
 struct Child {
-    /// The PTY leader (our direct child).
-    pid: Pid,
-    /// claude itself, the leader's child; looked up once it exists.
-    claude: Option<Pid>,
+    leader: Pid,
+    /// The agent itself, the leader's child; looked up once it exists.
+    agent: Option<Pid>,
     master: OwnedFd,
-    /// Set once we asked it to exit for hibernation.
-    stopping_since: Option<Instant>,
+    parser: vt100::Parser<Cb>,
+    /// Bytes for the agent it hasn't read yet, written as it reads, so a large
+    /// paste can't stall the loop while the agent is busy writing.
+    queue: Vec<u8>,
+    /// Held keys replayed after a wake: each Enter is sent on its own, a
+    /// moment after the text before it (see `step_replay`).
+    replay: VecDeque<Vec<u8>>,
+    replay_at: Option<Instant>,
+}
+
+impl Child {
+    fn cb(&self) -> &Cb {
+        self.parser.callbacks()
+    }
+
+    fn agent_pid(&mut self) -> Option<Pid> {
+        if self.agent.is_none() {
+            self.agent = child_of(self.leader);
+        }
+        self.agent
+    }
+
+    /// The visible screen as plain text.
+    fn screen_text(&self) -> String {
+        let s = self.parser.screen();
+        s.rows(0, s.size().1.get()).map(|r| r.trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn buffered(&self) -> usize {
+        self.queue.len() + self.replay.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// Write what the agent will take now; the rest waits for POLLOUT.
+    fn flush(&mut self) {
+        let fd = unsafe { BorrowedFd::borrow_raw(self.master.as_raw_fd()) };
+        while !self.queue.is_empty() {
+            match nix::unistd::write(fd, &self.queue) {
+                Ok(n) => {
+                    self.queue.drain(..n);
+                }
+                Err(Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => return,
+                Err(_) => {
+                    self.queue.clear();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Feed the replay to the agent without blocking: text goes on the write
+    /// queue at once; an Enter waits until the text before it was taken and a
+    /// moment has passed. For Claude it first checks that focus isn't on the
+    /// agents panel (keyboard focus can sit there with nothing on screen
+    /// showing it), where Enter would start a background task: the panel is
+    /// closed and the rest kept as text, never submitted there.
+    fn step_replay(&mut self, claude: bool) {
+        while let Some(front) = self.replay.front() {
+            if !ENTERS.contains(&front.as_slice()) {
+                let chunk = self.replay.pop_front().unwrap_or_default();
+                self.queue.extend_from_slice(&chunk);
+                self.replay_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+                continue;
+            }
+            if !self.queue.is_empty() || self.replay_at.is_some_and(|t| Instant::now() < t) {
+                break; // after the text is in and has been drawn
+            }
+            if claude && agents_panel_open(&self.screen_text()) {
+                self.queue.extend_from_slice(b"\x1b");
+                let rest: Vec<u8> = self.replay.drain(..).filter(|c| !ENTERS.contains(&c.as_slice())).flatten().collect();
+                self.queue.extend_from_slice(&rest);
+                break;
+            }
+            let enter = self.replay.pop_front().unwrap_or_default();
+            self.queue.extend_from_slice(&enter);
+            self.replay_at = Some(Instant::now() + REPLAY_ENTER_GAP);
+        }
+        self.flush();
+    }
+
+    /// Keys on their way that the agent never took (its own queries' replies dropped).
+    fn untaken(self) -> Vec<u8> {
+        let mut all = self.queue;
+        all.extend(self.replay.into_iter().flatten());
+        split_input(&all).1
+    }
+}
+
+/// Typed keys as replay chunks: text, then each Enter on its own.
+fn replay_chunks(data: &[u8]) -> Vec<Vec<u8>> {
+    let (mut out, mut start, mut i) = (vec![], 0, 0);
+    while i < data.len() {
+        let Some(enter) = ENTERS.iter().find(|e| data[i..].starts_with(e)) else {
+            i += 1;
+            continue;
+        };
+        if start < i {
+            out.push(data[start..i].to_vec());
+        }
+        out.push(enter.to_vec());
+        i += enter.len();
+        start = i;
+    }
+    if start < data.len() {
+        out.push(data[start..].to_vec());
+    }
+    out
+}
+
+struct Asleep {
+    /// What was typed for a resume that failed, kept for the next try; how
+    /// many failed in a row; the first Ctrl+C of the two that quit.
+    retry: Vec<u8>,
+    failed: u32,
+    ctrl_c_at: Option<Instant>,
+    /// When to compact the conversation, the compaction running now (with
+    /// its lock), and when one finished.
+    compact_plan: Option<compact::Plan>,
+    compactor: Option<(std::process::Child, std::fs::File)>,
+    compacted_at: Option<f64>,
+}
+
+impl Asleep {
+    fn new(retry: Vec<u8>, failed: u32) -> Self {
+        Self { retry, failed, ctrl_c_at: None, compact_plan: None, compactor: None, compacted_at: None }
+    }
 }
 
 struct Waking {
+    child: Child,
     since: Instant,
+    /// Claude's SessionStart count before the resume.
     starts_before: u64,
-    held_input: Vec<u8>,
-    /// claude's output while it starts up and the held input is replayed.
-    /// Shown in one go once it is ready, instead of the startup flicker and
-    /// the input being retyped.
+    /// Keys typed for the agent's prompt, written once it is there.
+    held: Vec<u8>,
+    /// The agent's output until it is shown, then shown in one go instead of
+    /// the startup flicker.
     output: Vec<u8>,
-    /// claude's screen is showing: it wanted something from the user first.
     revealed: bool,
-    /// Reached its prompt: from here, exiting is the user quitting.
-    ready: bool,
-    /// Shown and in use past the timeout, held keys still waiting: exiting
-    /// is the user quitting too.
-    ready_for_exit: bool,
-    /// The agent is showing something that waits on the user (login, trust).
+    /// The agent reports it waits on the user (login, trust): keys go to it.
     blocked: bool,
+    failed: u32,
+}
+
+enum Phase {
+    Awake(Child),
+    Stopping { child: Child, since: Instant, keys: Vec<u8>, wake: bool },
+    Asleep(Asleep),
+    Waking(Waking),
+    /// Before the first start, and in passing.
+    Gone,
 }
 
 pub struct Session {
-    agent: Agent,
+    kind: Agent,
+    name: String,
     real: PathBuf,
     args: Vec<String>,
     exe: String,
@@ -242,61 +365,38 @@ pub struct Session {
     cwd: PathBuf,
     track_timers: bool,
     orig_termios: Termios,
-    parser: vt100::Parser<TitleCb>,
-    child: Option<Child>,
-    waking: Option<Waking>,
-    asleep: bool,
-    last_activity: Instant,
-    /// `last_activity` before the latest burst of screen changes, and when
-    /// the screen last changed.
-    prev_activity: Instant,
-    last_change: Instant,
-    /// The compaction (its PreCompact time) already accounted for.
-    compact_seen: f64,
-    last_output: Instant,
-    screen_hash: u64,
-    /// When the user last typed; compared with the last submitted prompt to
-    /// tell whether text may be sitting unsent in the prompt box.
-    last_input_at: f64,
+    phase: Phase,
     status: Status,
     cfg: Config,
-    /// While asleep: when to compact the conversation, the compaction
-    /// running now (with its lock), and when it finished.
-    compact_plan: Option<compact::Plan>,
-    compactor: Option<(std::process::Child, std::fs::File)>,
-    compacted_at: Option<f64>,
-    /// The permission mode to wake in, read when it went to sleep.
+    /// When the user last typed a key, and when the agent last came back
+    /// (epoch seconds).
+    last_key: f64,
+    woke_at: f64,
+    last_output: Instant,
+    /// The resume command the agent reported (OSC 7577).
+    resume: Option<proto::Resume>,
+    /// Claude: the permission mode to wake in, read when it went to sleep.
     resume_mode: Option<String>,
-    /// pi: the session file and working directory to resume, read when it
-    /// went to sleep, and the last activity the extension reported.
+    /// pi that doesn't report a resume command: the session file and
+    /// directory its extension named when it went to sleep.
     pi_resume: Option<(String, PathBuf)>,
     pi_seen_event: f64,
-    /// agy: the conversation and permission mode to resume, read when it
-    /// went to sleep; the conversation's title; when the open conversation
-    /// was last looked up.
+    /// agy: the conversation and permission mode to resume; the
+    /// conversation's title; when the open conversation was last looked up.
     agy_resume: Option<(String, Option<String>)>,
     agy_title: Option<(String, String)>,
     agy_checked: Option<Instant>,
     agy_title_at: Option<Instant>,
-    /// Unsent text the prompt held when the session went to sleep: shown on
-    /// the sleep screen and put back on wake.
+    /// Unsent text the prompt held when it went to sleep: shown on the sleep
+    /// screen and put back on wake.
     draft: Option<String>,
-    /// Keys typed, or a wake asked for, while the agent was exiting to sleep.
-    stopping_input: Vec<u8>,
-    wake_when_down: bool,
-    /// After a resume that failed: what was typed for it, kept for the next
-    /// try; how many failed in a row; Ctrl+C presses on the sleep screen.
-    retry_input: Vec<u8>,
-    /// Keys for the agent it hasn't taken yet: written as it reads, so a
-    /// large paste can't stall the loop while the agent is busy writing.
-    to_agent: Vec<u8>,
-    /// Held keys being replayed after a wake: each Enter is sent on its own,
-    /// a moment after the text before it (see `replay`).
-    replay_queue: std::collections::VecDeque<Vec<u8>>,
-    replay_next_at: Option<Instant>,
+    /// The terminal we run in, if it takes OSC 7577: its token, and the
+    /// command last reported to it (pi's and wrapped agents' own, which
+    /// start through the shim and so come back under the wrapper).
+    outer_token: Option<String>,
+    outer_sent: Option<proto::Resume>,
     quit: bool,
-    failed_wakes: u32,
-    ctrl_c_at: Option<Instant>,
+    buf: Vec<u8>,
 }
 
 static TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
@@ -391,57 +491,66 @@ fn child_of(parent: Pid) -> Option<Pid> {
     })
 }
 
-/// Background Bash/Monitor commands run as `bash -c source
-/// .../shell-snapshots/...` under claude; MCP servers do not. `None` when
-/// the process list can't be read.
-pub(crate) fn has_tool_processes(pid: Pid) -> Option<bool> {
-    // -ww: never cut the command line to the terminal width (Linux procps).
-    let o = Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output().ok().filter(|o| o.status.success())?;
-    Some(String::from_utf8_lossy(&o.stdout).lines().any(|l| {
-        let mut it = l.split_whitespace();
-        it.next() == Some(&pid.to_string()) && l.contains("shell-snapshots")
-    }))
+/// A resume report for the terminal we run in: the agent's command, owned by
+/// this wrapper, signed with that terminal's token. `None` (clear) when there
+/// is no command or it doesn't fit.
+fn outer_report(token: &str, me: u32, record: Option<&proto::Resume>) -> Vec<u8> {
+    let head = format!("pid={me}:time={}", now() as i64);
+    let report = record.map(|r| {
+        let argv: Vec<String> = r.argv.iter().map(|a| proto::b64(a)).collect();
+        let mut body = format!("{head}:argv={}", argv.join(","));
+        if let Some(cwd) = &r.cwd {
+            body.push_str(&format!(":cwd={}", proto::b64(&cwd.to_string_lossy())));
+        }
+        proto::sign(&body, token)
+    });
+    match report {
+        Some(r) if r.len() <= 2048 => r.into_bytes(),
+        _ => proto::sign(&format!("{head}:clear=1"), token).into_bytes(),
+    }
 }
 
 impl Session {
-    pub fn new(agent: Agent, real: PathBuf, args: Vec<String>) -> Result<Self> {
-        let ws = winsize();
+    pub fn new(kind: Agent, real: PathBuf, args: Vec<String>) -> Result<Self> {
         let exe = std::env::current_exe()?.canonicalize()?.to_string_lossy().into_owned();
         let me = std::process::id();
         let cwd = std::env::current_dir().unwrap_or_default();
+        let name = match kind {
+            Agent::Claude => "claude".to_string(),
+            Agent::Pi => "pi".to_string(),
+            Agent::Agy => "agy".to_string(),
+            Agent::Other => real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "agent".into()),
+        };
+        // A token is for the first process on the terminal that set it: us.
+        // The agent gets one of ours.
+        let outer_token = std::env::var(proto::TOKEN_ENV)
+            .ok()
+            .filter(|t| (22..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         Ok(Self {
-            track_timers: agent == Agent::Claude && !args::has_own_settings(&args),
-            agent,
-            real,
-            args,
-            exe,
-            me,
-            orig_termios: termios::tcgetattr(stdin()).context("stdin is not a terminal")?,
-            parser: new_parser(&ws),
-            child: None,
-            waking: None,
-            asleep: false,
-            last_activity: Instant::now(),
-            prev_activity: Instant::now(),
-            last_change: Instant::now(),
-            compact_seen: 0.0,
-            last_output: Instant::now(),
-            screen_hash: 0,
-            last_input_at: 0.0,
+            track_timers: kind == Agent::Claude && !args::has_own_settings(&args),
             status: Status {
                 pid: me,
-                agent: agent.name().into(),
+                agent: name.clone(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 since: now(),
                 herdr_pane: herdr::pane(),
                 started: crate::state::process_started(me).unwrap_or_else(now),
                 ..Default::default()
             },
+            kind,
+            name,
+            real,
+            args,
+            exe,
+            me,
             cwd,
+            orig_termios: termios::tcgetattr(stdin()).context("stdin is not a terminal")?,
+            phase: Phase::Gone,
             cfg: Config::load(),
-            compact_plan: None,
-            compactor: None,
-            compacted_at: None,
+            last_key: 0.0,
+            woke_at: now(),
+            last_output: Instant::now(),
+            resume: None,
             resume_mode: None,
             pi_resume: None,
             pi_seen_event: 0.0,
@@ -450,15 +559,10 @@ impl Session {
             agy_checked: None,
             agy_title_at: None,
             draft: None,
-            stopping_input: vec![],
-            wake_when_down: false,
-            retry_input: vec![],
-            to_agent: vec![],
-            replay_queue: Default::default(),
-            replay_next_at: None,
+            outer_token,
+            outer_sent: None,
             quit: false,
-            failed_wakes: 0,
-            ctrl_c_at: None,
+            buf: vec![0u8; 64 * 1024],
         })
     }
 
@@ -468,6 +572,26 @@ impl Session {
 
     fn hooks(&self) -> HookState {
         HookState::load(&HookState::path(self.me))
+    }
+
+    fn child(&self) -> Option<&Child> {
+        match &self.phase {
+            Phase::Awake(c) | Phase::Stopping { child: c, .. } => Some(c),
+            Phase::Waking(w) => Some(&w.child),
+            _ => None,
+        }
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        match &mut self.phase {
+            Phase::Awake(c) | Phase::Stopping { child: c, .. } => Some(c),
+            Phase::Waking(w) => Some(&mut w.child),
+            _ => None,
+        }
+    }
+
+    fn asleep(&self) -> bool {
+        matches!(self.phase, Phase::Asleep(_))
     }
 
     fn raw_mode(&self) {
@@ -480,7 +604,9 @@ impl Session {
         let _ = termios::tcsetattr(stdin(), SetArg::TCSANOW, &self.orig_termios);
     }
 
-    fn spawn(&mut self, claude_args: &[String], cwd: Option<&std::path::Path>) -> Result<()> {
+    /// Start `program` on a new PTY under a PTY leader. `waking`: a resume
+    /// of the conversation that went to sleep.
+    fn spawn(&self, program: &Path, user_args: &[String], cwd: Option<&Path>, waking: bool) -> Result<Child> {
         let ws = winsize();
         let pty = openpty(Some(&ws), None)?;
         for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
@@ -491,7 +617,7 @@ impl Session {
             argv.push("--settings".into());
             argv.push(hook::settings_json(&self.exe, &HookState::path(self.me)));
         }
-        match self.agent {
+        match self.kind {
             Agent::Pi => {
                 // Explicit -e paths load even with --no-extensions.
                 argv.push("-e".into());
@@ -502,36 +628,39 @@ impl Session {
                 argv.push("--plugin-dir".into());
                 argv.push(draft::claude_mod_dir().to_string_lossy().into_owned());
             }
-            Agent::Agy => {}
+            Agent::Agy | Agent::Other => {}
         }
-        argv.extend_from_slice(claude_args);
+        argv.extend_from_slice(user_args);
         // A report is this process's: never one left by the one before.
         let _ = std::fs::remove_file(draft::out_path(self.me));
-        if self.child.is_none() && !self.asleep && self.waking.is_none() {
-            // First start: nothing a dead wrapper with this PID left counts.
-            crate::state::cleanup(self.me);
-        }
         let slave = pty.slave;
-        // A leader process owns the PTY session and runs claude beneath it;
-        // see leader.rs for why claude cannot lead the session itself.
+        let cb = Cb::default();
+        // A leader process owns the PTY session and runs the agent beneath it;
+        // see leader.rs for why the agent cannot lead the session itself.
         let mut cmd = Command::new(&self.exe);
         cmd.arg("__pty-leader")
-            .arg(&self.real)
+            .arg(program)
             .args(&argv)
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?)
             .env("AGENT_HIBERNATE_PID", self.me.to_string())
-            .env("AGENT_HIBERNATE_ARG0", self.agent.name());
-        if self.agent == Agent::Pi {
+            .env("AGENT_HIBERNATE_ARG0", &self.name);
+        // Only agents whose resume command we use get a token: anything else
+        // that holds one (a tool Claude runs) could report a command.
+        match self.kind {
+            Agent::Pi | Agent::Other => cmd.env(proto::TOKEN_ENV, cb.resume.token()),
+            Agent::Claude | Agent::Agy => cmd.env_remove(proto::TOKEN_ENV),
+        };
+        if self.kind == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
             // The draft is only for the session it came from.
             match &self.status.session_id {
-                Some(id) if self.asleep || self.waking.is_some() => cmd.env(pi::EXPECT_ENV, id),
+                Some(id) if waking => cmd.env(pi::EXPECT_ENV, id),
                 _ => cmd.env_remove(pi::EXPECT_ENV),
             };
         }
-        if self.agent == Agent::Agy {
+        if self.kind == Agent::Agy {
             // Report state on our terminal without probing the outer one.
             cmd.env(agy::OSC_ENV, "on");
         }
@@ -551,23 +680,23 @@ impl Session {
                 Ok(())
             });
         }
-        let child = crate::retry::spawn_now(&mut cmd).with_context(|| format!("starting {}", self.real.display()))?;
-        self.to_agent.clear();
-        self.replay_queue.clear();
+        let leader = crate::retry::spawn_now(&mut cmd).with_context(|| format!("starting {}", program.display()))?;
         drop(slave);
         nix::fcntl::fcntl(pty.master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK))?;
-        self.parser = new_parser(&ws);
-        self.child = Some(Child { pid: Pid::from_raw(child.id() as i32), claude: None, master: pty.master, stopping_since: None });
-        self.status.child_pid = None;
-        Ok(())
+        Ok(Child {
+            leader: Pid::from_raw(leader.id() as i32),
+            agent: None,
+            master: pty.master,
+            parser: vt100::Parser::new_with_callbacks(nz(ws.ws_row), nz(ws.ws_col), 0, cb),
+            queue: vec![],
+            replay: VecDeque::new(),
+            replay_at: None,
+        })
     }
 
     pub fn run(mut self) -> Result<i32> {
         anyhow::ensure!(crate::state::runtime_ok(), "no private runtime directory to keep session state in");
         let signals = Signals::install()?;
-        if self.agent == Agent::Claude {
-            detect::refresh_in_background();
-        }
         let _ = TERMIOS.set(libc::termios::from(self.orig_termios.clone()));
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -575,65 +704,82 @@ impl Session {
             default_hook(info);
         }));
         self.raw_mode();
-        let first_args = self.args.clone();
-        if let Err(e) = self.spawn(&first_args, None) {
-            self.cooked_mode();
-            return Err(e);
+        // Nothing a dead wrapper with this PID left counts.
+        crate::state::cleanup(self.me);
+        let (real, first) = (self.real.clone(), self.args.clone());
+        match self.spawn(&real, &first, None, false) {
+            Ok(c) => self.phase = Phase::Awake(c),
+            Err(e) => {
+                self.cooked_mode();
+                return Err(e);
+            }
         }
         let code = self.event_loop(&signals);
+        // The user quit: nothing to resume. Ended by the terminal (a signal),
+        // the record stays; that is when the terminal needs it.
+        if code < 128
+            && self.outer_sent.take().is_some()
+            && let Some(token) = &self.outer_token
+        {
+            out(&outer_report(token, self.me, None));
+        }
         out(RESET_MODES.as_bytes());
         self.cooked_mode();
         crate::state::cleanup(self.me);
         Ok(code)
     }
 
+    /// Keys and bytes waiting anywhere for the agent.
+    fn buffered(&self) -> usize {
+        let phase = match &self.phase {
+            Phase::Stopping { keys, .. } => keys.len(),
+            Phase::Waking(w) => w.held.len(),
+            _ => 0,
+        };
+        phase + self.child().map_or(0, Child::buffered)
+    }
+
     fn event_loop(&mut self, signals: &Signals) -> i32 {
-        let mut buf = vec![0u8; 64 * 1024];
         let mut last_tick = Instant::now();
         loop {
-            let master_fd = self.child.as_ref().map(|c| c.master.as_raw_fd());
-            // A full queue for the agent: stop reading the terminal until it drains.
-            let queued = self.to_agent.len() + self.replay_queue.iter().map(Vec::len).sum::<usize>()
-                + self.waking.as_ref().map_or(0, |w| w.held_input.len()) + self.stopping_input.len();
-            // Only while an agent is there to take it; asleep, a key must always wake it.
-            let stdin_flags = if queued > QUEUE_LIMIT && self.child.is_some() { PollFlags::empty() } else { PollFlags::POLLIN };
-            let mut fds = vec![
-                PollFd::new(stdin(), stdin_flags),
-                PollFd::new(signals.pipe.as_fd(), PollFlags::POLLIN),
-            ];
-            if let Some(fd) = master_fd {
-                let mut flags = PollFlags::POLLIN;
-                if !self.to_agent.is_empty() {
-                    flags |= PollFlags::POLLOUT;
-                }
+            let master = self.child().map(|c| (c.master.as_raw_fd(), !c.queue.is_empty()));
+            // A full queue for the agent: stop reading the terminal until it
+            // drains. Asleep, a key must always get through to wake it.
+            let stdin_flags = if self.buffered() > QUEUE_LIMIT && master.is_some() { PollFlags::empty() } else { PollFlags::POLLIN };
+            let mut fds = vec![PollFd::new(stdin(), stdin_flags), PollFd::new(signals.pipe.as_fd(), PollFlags::POLLIN)];
+            if let Some((fd, pending)) = master {
+                let flags = if pending { PollFlags::POLLIN | PollFlags::POLLOUT } else { PollFlags::POLLIN };
                 fds.push(PollFd::new(unsafe { BorrowedFd::borrow_raw(fd) }, flags));
             }
-            let fast = self.waking.as_ref().is_some_and(|w| !w.revealed || w.since.elapsed() < READY_TIMEOUT) || !self.replay_queue.is_empty();
+            let fast = matches!(self.phase, Phase::Waking(_)) || self.child().is_some_and(|c| !c.replay.is_empty());
             let timeout = if fast { WAKE_POLL } else { Duration::from_millis(250) };
             let _ = poll(&mut fds, PollTimeout::from(timeout.as_millis() as u16));
             let ready = |i: usize| fds.get(i).and_then(|f| f.revents()).is_some_and(|r| !r.is_empty());
             let writable = fds.get(2).and_then(|f| f.revents()).is_some_and(|r| r.contains(PollFlags::POLLOUT));
             let (stdin_ready, sig_ready, master_ready) = (ready(0), ready(1), ready(2));
             drop(fds);
-            if writable {
-                self.flush_to_agent();
+            if writable && let Some(c) = self.child_mut() {
+                c.flush();
             }
-            if !self.replay_queue.is_empty() {
-                self.step_replay();
-            }
-
+            self.step_replay();
             if sig_ready {
                 signals.drain();
             }
             if master_ready {
-                self.pump_output(&mut buf);
+                self.pump_output();
             }
             if stdin_ready {
-                match nix::unistd::read(0, &mut buf) {
-                    Ok(0) | Err(Errno::EIO) => return self.shutdown(Signal::SIGHUP),
+                let mut buf = std::mem::take(&mut self.buf);
+                let read = nix::unistd::read(0, &mut buf);
+                match read {
+                    Ok(0) | Err(Errno::EIO) => {
+                        self.buf = buf;
+                        return self.shutdown(Signal::SIGHUP);
+                    }
                     Ok(n) => self.on_input(&buf[..n]),
                     Err(_) => {}
                 }
+                self.buf = buf;
             }
             if take(&signals.winch) {
                 self.resize();
@@ -642,24 +788,27 @@ impl Session {
                 return self.shutdown(Signal::SIGTERM);
             }
             if take(&signals.chld)
-                && let Some(code) = self.reap() {
-                    return code;
-                }
+                && let Some(code) = self.reap()
+            {
+                return code;
+            }
             if self.quit {
                 return 130;
             }
             if take(&signals.wake_now) {
-                if self.asleep {
-                    let held = std::mem::take(&mut self.retry_input);
-                    self.wake(held);
-                } else if self.child.as_ref().is_some_and(|c| c.stopping_since.is_some()) {
-                    self.wake_when_down = true;
+                match &mut self.phase {
+                    Phase::Asleep(a) => {
+                        let held = std::mem::take(&mut a.retry);
+                        self.wake(held);
+                    }
+                    Phase::Stopping { wake, .. } => *wake = true,
+                    _ => {}
                 }
             }
             if take(&signals.sleep_now) {
                 self.try_hibernate(true);
             }
-            if self.waking.is_some() {
+            if matches!(self.phase, Phase::Waking(_)) {
                 self.check_ready();
             }
             if last_tick.elapsed() >= TICK {
@@ -669,129 +818,157 @@ impl Session {
         }
     }
 
-    fn pump_output(&mut self, buf: &mut [u8]) {
-        let Some(child) = &self.child else { return };
-        let (fd, stopping) = (child.master.as_raw_fd(), child.stopping_since.is_some());
-        loop {
-            match nix::unistd::read(fd, buf) {
-                Ok(0) | Err(_) => return, // EAGAIN, or EIO once claude exits
-                Ok(n) => {
-                    self.last_output = Instant::now();
-                    if stopping {
-                        continue; // claude's goodbye text; the sleep screen replaces it
-                    }
-                    self.parser.process(&buf[..n]);
-                    match &mut self.waking {
-                        Some(w) if !w.revealed => w.output.extend_from_slice(&buf[..n]),
-                        _ => out(&buf[..n]),
-                    }
-                }
-            }
+    fn step_replay(&mut self) {
+        let claude = self.kind == Agent::Claude;
+        if let Phase::Awake(c) = &mut self.phase
+            && !c.replay.is_empty()
+        {
+            c.step_replay(claude);
         }
     }
 
-    /// Stop holding claude's output back: clear the resume screen and show
-    /// everything claude drew since it started.
-    fn reveal(&mut self) {
-        if let Some(w) = &mut self.waking
-            && !w.revealed {
-                w.revealed = true;
-                out(b"\x1b[2J\x1b[H");
-                out(&std::mem::take(&mut w.output));
-                herdr::mark_awake(self.agent.name());
+    /// Read what the agent wrote: show it (or hold it while waking), keep the
+    /// screen model and its reports up to date, answer its status query.
+    fn pump_output(&mut self) {
+        let kind = self.kind;
+        let (child, mut hold, stopping) = match &mut self.phase {
+            Phase::Awake(c) => (c, None, false),
+            Phase::Stopping { child, .. } => (child, None, true),
+            Phase::Waking(Waking { child, output, revealed: false, .. }) => (child, Some(output), false),
+            Phase::Waking(w) => (&mut w.child, None, false),
+            _ => return,
+        };
+        let fd = child.master.as_raw_fd();
+        loop {
+            let n = match nix::unistd::read(fd, &mut self.buf) {
+                Ok(0) | Err(_) => break, // EAGAIN, or EIO once the agent exits
+                Ok(n) => n,
+            };
+            self.last_output = Instant::now();
+            if stopping {
+                continue; // its goodbye; the sleep screen replaces it
             }
+            let chunk = &self.buf[..n];
+            child.parser.process(chunk);
+            match &mut hold {
+                Some(h) => h.extend_from_slice(chunk),
+                None => out(chunk),
+            }
+            let cb = child.parser.callbacks_mut();
+            if std::mem::take(&mut cb.queried) {
+                // Before the outer terminal's reply to the query after it
+                // (DA1), which would say the protocol is unsupported.
+                child.queue.extend_from_slice(proto::STATUS_REPLY);
+                child.flush();
+            }
+            let reports = std::mem::take(&mut child.parser.callbacks_mut().resume_reports);
+            if reports.is_empty() {
+                continue;
+            }
+            let agent = child.agent_pid().map(|p| p.as_raw() as u32);
+            for body in reports {
+                let before = child.cb().resume.record.clone();
+                let event = child.parser.callbacks_mut().resume.apply(&body, now() as i64, |p| Some(p) == agent);
+                log(&format!("resume report: {event:?}"));
+                // Only agents that resume by their own command use it.
+                let after = &child.cb().resume.record;
+                if matches!(kind, Agent::Pi | Agent::Other) && *after != before {
+                    self.resume = after.clone();
+                }
+            }
+        }
+        child.flush();
+    }
+
+    /// Stop holding the resuming agent's output back: clear the resume screen
+    /// and show everything it drew since it started.
+    fn reveal(&mut self) {
+        if let Phase::Waking(w) = &mut self.phase
+            && !w.revealed
+        {
+            w.revealed = true;
+            out(b"\x1b[2J\x1b[H");
+            out(&std::mem::take(&mut w.output));
+            herdr::mark_awake(&self.name);
+        }
     }
 
     fn on_input(&mut self, data: &[u8]) {
-        if self.asleep {
-            let keys = without_terminal_reports(data);
-            if keys.is_empty() {
-                return;
-            }
-            if self.failed_wakes > 0 && keys == b"\x03" {
-                // After a failed resume, Ctrl+C twice leaves.
-                if self.ctrl_c_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                    self.quit = true;
-                    return;
-                }
-                self.ctrl_c_at = Some(Instant::now());
-                out(b"\r\n  press Ctrl+C again to quit (the conversation is saved)\r\n");
-                return;
-            }
-            let mut held = std::mem::take(&mut self.retry_input);
-            held.extend_from_slice(&keys);
-            self.wake(held);
-        } else if let Some(w) = &mut self.waking
-            && !w.ready {
-            // Held until the agent is at its prompt, even once its screen is
-            // shown: a key there would go to whatever it shows first.
-            if w.revealed && (w.held_input.is_empty() || w.blocked) {
-                // A dialog it shows before the prompt (login, trust) gets the
-                // keys; held ones wait for the prompt, which is where they were
-                // typed for.
-                self.to_agent.extend_from_slice(data);
-                self.flush_to_agent();
-                self.last_input_at = now();
-                return;
-            }
-            w.held_input.extend_from_slice(data);
-            self.draw_waking_screen();
-        } else if let Some(child) = &self.child {
-            if child.stopping_since.is_none() {
-                if self.replay_queue.is_empty() {
-                    self.to_agent.extend_from_slice(data);
-                } else {
-                    self.replay_queue.push_back(data.to_vec()); // after the replay, in order
-                }
-                self.step_replay();
-                self.last_activity = Instant::now();
-                self.last_input_at = now();
-            } else {
-                // Going to sleep: keep the keys; they wake it once it's down.
-                self.stopping_input.extend_from_slice(&without_terminal_reports(data));
-            }
+        let (replies, keys) = split_input(data);
+        // Replies answer the agent's own queries, whatever the phase.
+        if !replies.is_empty()
+            && let Some(c) = self.child_mut()
+        {
+            c.queue.extend_from_slice(&replies);
+            c.flush();
         }
-    }
-
-    /// Write what the agent will take now; the rest waits for POLLOUT.
-    fn flush_to_agent(&mut self) {
-        let Some(c) = &self.child else {
-            self.to_agent.clear();
+        if keys.is_empty() {
             return;
-        };
-        let fd = unsafe { BorrowedFd::borrow_raw(c.master.as_raw_fd()) };
-        while !self.to_agent.is_empty() {
-            match nix::unistd::write(fd, &self.to_agent) {
-                Ok(n) => {
-                    self.to_agent.drain(..n);
+        }
+        match &mut self.phase {
+            Phase::Awake(c) => {
+                if c.replay.is_empty() {
+                    c.queue.extend_from_slice(&keys);
+                } else {
+                    c.replay.push_back(keys); // after the replay, in order
                 }
-                Err(Errno::EINTR) => {}
-                Err(Errno::EAGAIN) => return,
-                Err(_) => {
-                    self.to_agent.clear();
-                    return;
+                self.last_key = now();
+                self.step_replay();
+                if let Phase::Awake(c) = &mut self.phase {
+                    c.flush();
                 }
             }
+            // Going to sleep: they wake it once it's down.
+            Phase::Stopping { keys: k, .. } => k.extend_from_slice(&keys),
+            Phase::Waking(w) => {
+                // Held until the agent is at its prompt, even once its screen
+                // shows: a key there would go to whatever it shows first. A
+                // dialog it reports before the prompt (login, trust) gets new
+                // keys; held ones wait for the prompt they were typed for.
+                if w.revealed && (w.held.is_empty() || w.blocked) {
+                    w.child.queue.extend_from_slice(&keys);
+                    w.child.flush();
+                    self.last_key = now();
+                } else {
+                    w.held.extend_from_slice(&keys);
+                    self.draw_waking_screen();
+                }
+            }
+            Phase::Asleep(a) => {
+                if a.failed > 0 && keys == b"\x03" {
+                    // After a failed resume, Ctrl+C twice leaves.
+                    if a.ctrl_c_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                        self.quit = true;
+                        return;
+                    }
+                    a.ctrl_c_at = Some(Instant::now());
+                    out(b"\r\n  press Ctrl+C again to quit (the conversation is saved)\r\n");
+                    return;
+                }
+                let mut held = std::mem::take(&mut a.retry);
+                held.extend_from_slice(&keys);
+                self.wake(held);
+            }
+            Phase::Gone => {}
         }
     }
 
     fn resize(&mut self) {
         let ws = winsize();
-        self.parser.screen_mut().set_size(nz(ws.ws_row), nz(ws.ws_col));
-        if let Some(c) = &self.child {
+        if let Some(c) = self.child_mut() {
+            c.parser.screen_mut().set_size(nz(ws.ws_row), nz(ws.ws_col));
             unsafe {
                 let _ = set_winsize(c.master.as_raw_fd(), &ws);
             }
-        } else if self.asleep {
+        } else if self.asleep() {
             self.draw_sleep_screen();
         }
     }
 
     /// Returns the exit code when the session is over.
     fn reap(&mut self) -> Option<i32> {
-        let child = self.child.as_ref()?;
-        let status = waitpid(child.pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)).ok()?;
-        match status {
+        let leader = self.child()?.leader;
+        match waitpid(leader, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)).ok()? {
             WaitStatus::Stopped(..) => {
                 self.suspend();
                 None
@@ -803,87 +980,84 @@ impl Session {
     }
 
     fn child_gone(&mut self, code: i32) -> Option<i32> {
-        let mut buf = vec![0u8; 64 * 1024];
-        self.pump_output(&mut buf); // flush claude's last words to the terminal
-        let hibernating = self.child.as_ref().is_some_and(|c| c.stopping_since.is_some());
-        // Exited while resuming, before it was ever ready: the resume failed
-        // (a flag it rejects, a conversation it can't open, a crash). Stay
-        // asleep with what was typed, show why, and let a key try again.
-        let failed_wake = self.waking.as_ref().filter(|w| !w.ready && !w.ready_for_exit).map(|w| (w.held_input.clone(), w.output.clone()));
-        // Keys the agent never took: kept for the next wake.
-        let mut untaken = std::mem::take(&mut self.to_agent);
-        untaken.extend(self.replay_queue.drain(..).flatten());
-        self.replay_next_at = None;
-        if hibernating && failed_wake.is_none() {
-            untaken.extend_from_slice(&self.stopping_input);
-            self.stopping_input = untaken;
-        }
-        self.waking = None;
-        self.child = None;
-        self.status.child_pid = None;
-        if let Some((held, output)) = failed_wake {
-            self.failed_wakes += 1;
-            log(&format!("resume exited with {code} before it was ready (attempt {})", self.failed_wakes));
-            self.asleep = true;
-            self.status.asleep = true;
-            self.retry_input = held;
-            self.draw_sleep_screen();
-            let why = String::from_utf8_lossy(&output);
-            let why: Vec<String> = strip_escapes(&why).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
-            let mut msg = format!("\r\n  the resume exited ({code}) before it was ready");
-            for l in why.iter().rev().take(4).rev() {
-                msg.push_str(&format!("\r\n  │ {}", l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()));
+        self.pump_output(); // its last words
+        match std::mem::replace(&mut self.phase, Phase::Gone) {
+            Phase::Awake(_) => Some(code), // the user quit
+            Phase::Stopping { child, keys, wake, .. } => {
+                let mut all = child.untaken();
+                all.extend_from_slice(&keys);
+                self.went_down(all, wake);
+                None
             }
-            msg.push_str("\r\n  press a key to try again, Ctrl+C twice to quit\r\n");
-            out(msg.as_bytes());
-            self.status.save();
-            return None;
+            Phase::Waking(w) => {
+                // Exited before it was ready: the resume failed (a flag it
+                // rejects, a conversation it can't open, a crash). Stay asleep
+                // with what was typed, show why, and let a key try again.
+                let failed = w.failed + 1;
+                log(&format!("resume exited with {code} before it was ready (attempt {failed})"));
+                self.phase = Phase::Asleep(Asleep::new(w.held, failed));
+                self.status.asleep = true;
+                self.draw_sleep_screen();
+                let why = String::from_utf8_lossy(&w.output);
+                let why: Vec<String> = strip_escapes(&why).lines().map(str::trim).filter(|l| !l.is_empty()).map(printable).collect();
+                let mut msg = format!("\r\n  the resume exited ({code}) before it was ready");
+                for l in why.iter().rev().take(4).rev() {
+                    msg.push_str(&format!("\r\n  │ {}", l.chars().take(winsize().ws_col.saturating_sub(6) as usize).collect::<String>()));
+                }
+                msg.push_str("\r\n  press a key to try again, Ctrl+C twice to quit\r\n");
+                out(msg.as_bytes());
+                self.status.save();
+                None
+            }
+            other => {
+                self.phase = other;
+                None
+            }
         }
-        self.reveal();
-        if !hibernating {
-            return Some(code); // the user quit claude
-        }
-        self.asleep = true;
+    }
+
+    /// The agent exited because we asked it to: asleep now. Keys typed while
+    /// it went down, or a wake asked for, start a wake at once.
+    fn went_down(&mut self, keys: Vec<u8>, wake: bool) {
+        let mut asleep = Asleep::new(vec![], 0);
         self.status.asleep = true;
         self.status.since = now();
-        self.compacted_at = None;
         let id = self.status.session_id.clone().unwrap_or_default();
-        if self.agent == Agent::Pi && self.cfg.sleep_with_draft {
-            self.draft = self.last_draft().or(self.draft.take());
+        if self.kind == Agent::Pi && self.cfg.sleep_with_draft {
+            // Its shutdown report has the editor's last state.
+            self.draft = self.last_draft(None).or(self.draft.take());
         }
         if let Some(d) = &self.draft {
             log(&format!("asleep with a draft of {} chars", d.len()));
         }
-        if self.agent == Agent::Claude {
+        if self.kind == Agent::Claude {
             self.resume_mode = crate::state::transcript_path(&id).and_then(|t| crate::state::last_permission_mode(&t, &id));
-            self.compact_plan = compact::plan(&id, &self.cwd);
-            if let Some(p) = &self.compact_plan {
+            asleep.compact_plan = compact::plan(&id, &self.cwd);
+            if let Some(p) = &asleep.compact_plan {
                 log(&format!("will compact {} tokens in {:.0}s", p.tokens, p.at - now()));
             }
         }
+        self.phase = Phase::Asleep(asleep);
         self.draw_sleep_screen();
-        herdr::mark_asleep(self.agent.name());
+        herdr::mark_asleep(&self.name);
         self.status.save();
-        let keys = std::mem::take(&mut self.stopping_input);
-        let asked = std::mem::take(&mut self.wake_when_down);
-        if !keys.is_empty() || asked {
+        if !keys.is_empty() || wake {
             self.wake(keys);
         }
-        None
     }
 
-    /// Claude handled Ctrl+Z and stopped, so the PTY leader stopped. Stop too
-    /// so the shell gets the terminal back; on `fg`, resume claude.
+    /// The agent handled Ctrl+Z and stopped, so the PTY leader stopped. Stop
+    /// too so the shell gets the terminal back; on `fg`, resume the agent.
     fn suspend(&mut self) {
         self.cooked_mode();
         let _ = kill(Pid::from_raw(0), Signal::SIGSTOP); // our process group
         // Continued by `fg`.
         self.raw_mode();
-        self.last_activity = Instant::now();
+        self.last_key = now();
         self.resize();
-        if let Some(c) = &self.child {
-            let _ = kill(c.pid, Signal::SIGCONT);
-            // Nudge a full redraw: claude repaints on a size change.
+        if let Some(c) = self.child() {
+            let _ = kill(c.leader, Signal::SIGCONT);
+            // Nudge a full redraw: agents repaint on a size change.
             let real = winsize();
             let shrunk = Winsize { ws_row: real.ws_row.saturating_sub(1).max(1), ..real };
             unsafe {
@@ -895,103 +1069,112 @@ impl Session {
 
     fn shutdown(&mut self, sig: Signal) -> i32 {
         self.stop_compacting();
-        let Some(pid) = self.child.as_ref().map(|c| c.pid) else { return 128 + sig as i32 };
+        let Some(leader) = self.child().map(|c| c.leader) else { return 128 + sig as i32 };
         self.reveal();
-        let _ = kill(pid, sig);
-        let mut buf = vec![0u8; 64 * 1024];
+        let _ = kill(leader, sig);
         let deadline = Instant::now() + KILL_GRACE;
         while Instant::now() < deadline {
-            // Pass claude's cleanup output through so it can restore the terminal.
-            self.pump_output(&mut buf);
-            match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            // Pass the agent's cleanup output through so it can restore the terminal.
+            self.pump_output();
+            match waitpid(leader, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
-                    self.pump_output(&mut buf);
+                    self.pump_output();
                     return 128 + sig as i32;
                 }
             }
         }
-        if let Some(agent) = self.child.as_ref().and_then(|c| c.claude).or_else(|| child_of(pid)) {
+        if let Some(agent) = self.child_mut().and_then(Child::agent_pid) {
             let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
         }
-        let _ = kill(pid, Signal::SIGKILL);
-        let _ = waitpid(pid, None);
+        let _ = kill(leader, Signal::SIGKILL);
+        let _ = waitpid(leader, None);
         128 + sig as i32
     }
 
-    /// The visible screen as plain text, the input herdr's rules expect.
-    fn screen_text(&self) -> String {
-        let s = self.parser.screen();
-        s.rows(0, s.size().1.get()).map(|r| r.trim_end().to_string()).collect::<Vec<_>>().join("\n")
-    }
-
-    fn detect(&self) -> detect::Detection {
-        detect::claude().detect(&self.screen_text(), &self.parser.callbacks().title)
-    }
-
     fn title(&self) -> String {
-        if self.agent == Agent::Agy {
-            let id = self.status.session_id.clone().unwrap_or_default();
-            return match &self.agy_title {
+        let id = self.status.session_id.clone().unwrap_or_default();
+        let t = match self.kind {
+            Agent::Agy => match &self.agy_title {
                 Some((tid, t)) if *tid == id => t.clone(),
-                _ => id,
-            };
+                _ => String::new(),
+            },
+            Agent::Pi => self.pi_state().title.unwrap_or_default(),
+            Agent::Claude => {
+                let t = self.child().map(|c| c.cb().title.clone()).unwrap_or_else(|| self.status.title.clone());
+                // Drop claude's status glyph (spinner, ✳) before the session title.
+                t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string()
+            }
+            Agent::Other => self.child().map(|c| c.cb().title.trim().to_string()).unwrap_or_else(|| self.status.title.clone()),
+        };
+        if !t.is_empty() {
+            t
+        } else if !id.is_empty() {
+            id
+        } else {
+            self.name.clone()
         }
-        if self.agent == Agent::Pi {
-            let t = self.pi_state().title.unwrap_or_default();
-            return if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t };
-        }
-        let t = self.parser.callbacks().title.trim();
-        // Drop claude's status glyph (spinner, ✳) before the session title.
-        let t = t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
-        if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t.to_string() }
     }
 
-    /// While resuming: once claude is ready, replay the held input, then
-    /// show the result.
-    fn check_ready(&mut self) {
-        let Some(w) = &self.waking else { return };
-        let (elapsed, starts_before) = (w.since.elapsed(), w.starts_before);
-        if self.last_output.elapsed() < READY_QUIET && elapsed < READY_TIMEOUT {
-            return;
-        }
-        if elapsed >= READY_TIMEOUT && self.waking.as_ref().is_some_and(|w| w.revealed) && self.last_output.elapsed() < READY_QUIET {
-            return; // shown and still drawing
-        }
-        let (ready, state) = match self.agent {
+    /// The conversation this claude shows: Claude's own record for the
+    /// process (which follows the agents panel switching conversations
+    /// without a SessionStart), else the last SessionStart hook.
+    fn claude_session_id(c: &Child, hooks: &HookState) -> Option<String> {
+        c.agent
+            .and_then(|p| crate::state::claude_registry(p.as_raw() as u32))
+            .and_then(|r| r["sessionId"].as_str().map(str::to_string))
+            .or_else(|| hooks.session_id.clone())
+    }
+
+    /// The resumed agent is on the conversation it was asked to resume, at
+    /// its prompt. Its status report says it's at rest; this is the rest.
+    fn at_resumed_prompt(&self, w: &Waking) -> bool {
+        match self.kind {
             Agent::Claude => {
                 let hooks = self.hooks();
-                let started = !self.track_timers || hooks.session_starts > starts_before;
-                // On the conversation it was asked to resume.
-                let same = self.claude_session_id(&hooks).is_none_or(|id| self.status.session_id.as_deref() == Some(id.as_str()));
-                // Ready once claude has drawn its prompt box and is not busy. An
-                // empty screen also classifies as idle, so the box is required.
-                let text = self.screen_text();
-                let state = self.detect().state;
-                (started && same && state == detect::State::Idle && at_prompt(&text), state)
+                let started = !self.track_timers || hooks.session_starts > w.starts_before;
+                let same = Self::claude_session_id(&w.child, &hooks).is_none_or(|id| self.status.session_id.as_deref() == Some(id.as_str()));
+                // Its own prompt, not a picker or the agents panel.
+                started && same && at_prompt(&w.child.screen_text())
             }
             Agent::Pi => {
-                // The state file was cleared before the resume: a session_start
-                // in it is the new pi's, and pi has drawn its editor once quiet.
+                // The state file was cleared before the resume: a start in it
+                // is the new pi's.
                 let st = self.pi_state();
-                let state = if st.dialogs > 0 { detect::State::Blocked } else { detect::State::Unknown };
-                // On the session it was asked to resume, not a fresh one.
-                let same = self.pi_resume.as_ref().is_none_or(|(f, _)| st.session_file.as_deref() == Some(f.as_str()))
-                    && (self.status.session_id.is_none() || st.session_id == self.status.session_id);
-                (st.starts > 0 && same && !st.busy && st.dialogs == 0, state)
+                let file_ok = match (&self.resume, &self.pi_resume) {
+                    (None, Some((f, _))) => st.session_file.as_deref() == Some(f.as_str()),
+                    _ => true,
+                };
+                let id_ok = self.status.session_id.is_none() || st.session_id == self.status.session_id;
+                st.starts > 0 && file_ok && id_ok && !st.busy && st.dialogs == 0
             }
             Agent::Agy => {
-                // The report was cleared before the resume: ready once agy
-                // reports idle and its prompt box is drawn.
-                let r = self.parser.callbacks().agy.clone().unwrap_or_default();
-                let state = if r.state == "blocked" { detect::State::Blocked } else { detect::State::Unknown };
-                let pid = self.child.as_ref().and_then(|c| c.claude).map(|p| p.as_raw() as u32);
+                let pid = w.child.agent.map(|p| p.as_raw() as u32);
                 let want = self.agy_resume.as_ref().map(|(id, _)| id.clone());
-                let same = pid.is_some_and(|p| agy::open_conversations(p).as_slice() == want.as_slice());
-                (r.idle() && same && agy::prompt(self.parser.screen()).is_some(), state)
+                pid.is_some_and(|p| agy::open_conversations(p).as_slice() == want.as_slice()) && agy::prompt(w.child.parser.screen()).is_some()
             }
-        };
-        if ready && self.draft.is_some() {
+            Agent::Other => true,
+        }
+    }
+
+    /// While waking: once the agent is at its prompt, put the draft back,
+    /// replay the held keys and show it. A dialog it reports first is shown
+    /// and gets new keys; the held ones wait for the prompt.
+    fn check_ready(&mut self) {
+        let Phase::Waking(w) = &self.phase else { return };
+        let elapsed = w.since.elapsed();
+        let quiet = self.last_output.elapsed() >= READY_QUIET;
+        if !quiet && (elapsed < READY_TIMEOUT || w.revealed) {
+            return;
+        }
+        let status = &w.child.cb().status;
+        let blocked = status.blocked();
+        let ready = status.resting() && !blocked && self.at_resumed_prompt(w);
+        if crate::state::env("DEBUG_WAKE").is_some() {
+            log(&format!("check_ready {:.1}s resting={} blocked={} prompt={} held_by={:?}", elapsed.as_secs_f64(), status.resting(), blocked, self.at_resumed_prompt(w), status.held_by("x")));
+        }
+        let mut paste = None;
+        if ready && let Some(d) = &self.draft {
             // The draft goes back before any held key, so those land after it.
             match self.draft_restored() {
                 None if elapsed < DRAFT_WAIT => return,
@@ -1000,52 +1183,48 @@ impl Session {
                     // The mod or extension couldn't: paste it, newlines as
                     // newlines (bracketed paste), never as Enter.
                     log("draft not put back by the agent; pasting it");
-                    let bracketed = self.parser.screen().bracketed_paste();
-                    if let Some(d) = &self.draft {
-                        let paste = draft::paste(d, bracketed);
-                        self.replay_queue.push_back(paste);
-                    }
+                    paste = Some(draft::paste(d, w.child.parser.screen().bracketed_paste()));
                 }
             }
             self.draft = None;
             let _ = std::fs::remove_file(draft::in_path(self.me));
         }
         if ready {
-            if let Some(w) = &mut self.waking {
-                w.ready = true;
-            }
             log(&format!("ready after {:.2}s", elapsed.as_secs_f64()));
-            let held = std::mem::take(&mut self.waking.as_mut().unwrap().held_input);
-            if !held.is_empty() {
-                self.replay(&held);
-                self.last_input_at = now();
-            } else {
-                self.step_replay(); // a pasted draft
-            }
-            self.finish_waking();
+            self.finish_waking(true, paste);
             return;
         }
-        if let Some(w) = &mut self.waking {
-            w.blocked = state == detect::State::Blocked;
-        }
-        // A login, trust or other dialog came up first: show it and pass keys
-        // through. The held input waits for the prompt box.
-        if state == detect::State::Blocked || elapsed >= REVEAL_AFTER {
-            if !self.waking.as_ref().is_some_and(|w| w.revealed) {
-                log(&format!("revealed after {:.2}s: {} is {state:?}", elapsed.as_secs_f64(), self.agent.name()));
+        if let Phase::Waking(w) = &mut self.phase {
+            w.blocked = blocked;
+            if (blocked || elapsed >= REVEAL_AFTER) && !w.revealed {
+                log(&format!("revealed after {:.2}s: {}", elapsed.as_secs_f64(), w.child.cb().status.held_by(&self.name).unwrap_or_default()));
             }
+        }
+        if blocked || elapsed >= REVEAL_AFTER {
             self.reveal();
         }
-        // Never type held keys into whatever is on screen now: they wait
-        // until its prompt is up. Past the timeout the agent is on screen and
-        // in use; with nothing held, the wake is simply over.
-        if elapsed >= READY_TIMEOUT && !self.waking.as_ref().is_some_and(|w| w.blocked) {
-            // Up and on screen, but not at the prompt it resumed (another
-            // conversation, a screen the rules don't know): it is awake, and
-            // its own checks take over. Held keys are never typed into it;
-            // they are put in the agent's view as text, not submitted.
-            let held = self.waking.as_mut().map(|w| std::mem::take(&mut w.held_input)).unwrap_or_default();
-            let text = typed_preview(&held).replace(" ⏎ ", " ");
+        // Up and on screen past the timeout, but not at the prompt it resumed
+        // (another conversation, a screen it doesn't report): it is awake, and
+        // its own reports take over. Held keys are never typed into it.
+        if elapsed >= READY_TIMEOUT && !blocked {
+            self.finish_waking(false, None);
+        }
+    }
+
+    /// Waking is over: Awake with the agent. `at_prompt`: replay the held keys
+    /// into it; otherwise they are dropped, with a note where they went.
+    fn finish_waking(&mut self, at_prompt: bool, paste: Option<Vec<u8>>) {
+        self.reveal();
+        let Phase::Waking(w) = std::mem::replace(&mut self.phase, Phase::Gone) else { return };
+        let mut child = w.child;
+        if at_prompt {
+            child.replay.extend(paste);
+            child.replay.extend(replay_chunks(&w.held));
+            if !w.held.is_empty() {
+                self.last_key = now();
+            }
+        } else {
+            let text = typed_preview(&w.held).replace(" ⏎ ", " ");
             if !text.trim().is_empty() {
                 log(&format!("not ready by the timeout; held keys left unsent: {text:?}"));
                 herdr::notify("agent-hibernate", &format!("not sent after the wake: {text}"));
@@ -1053,271 +1232,161 @@ impl Session {
             if self.draft.take().is_some() {
                 log(&format!("not ready by the timeout; the draft is left in {}", draft::in_path(self.me).display()));
             }
-            self.finish_waking();
         }
+        child.step_replay(self.kind == Agent::Claude);
+        self.phase = Phase::Awake(child);
+        self.woke_at = now();
     }
 
-    fn finish_waking(&mut self) {
-        self.reveal();
-        self.waking = None;
-        self.failed_wakes = 0;
-        self.retry_input.clear();
-        self.last_activity = Instant::now();
+    /// The latest time the session was in use: a key, the agent's last report
+    /// (working, then at rest), pi's own events, the last wake.
+    fn last_used(&self) -> f64 {
+        let mut t = self.last_key.max(self.woke_at);
+        if let Some(c) = self.child() {
+            t = t.max(c.cb().status.changed_at);
+        }
+        if self.kind == Agent::Pi {
+            t = t.max(self.pi_seen_event);
+        }
+        t
     }
 
     fn tick(&mut self) {
-        if self.waking.is_some() {
-            if let Some(c) = &mut self.child
-                && c.claude.is_none()
-            {
-                c.claude = child_of(c.pid);
-            }
-            return;
+        if !matches!(self.phase, Phase::Awake(_)) {
+            self.report_outer();
         }
-        if let Some(c) = &mut self.child
-            && let Some(since) = c.stopping_since {
+        match &mut self.phase {
+            Phase::Waking(w) => {
+                w.child.agent_pid();
+                return;
+            }
+            Phase::Stopping { child, since, .. } => {
                 if since.elapsed() >= KILL_GRACE {
                     // The agent runs in its own process group under the leader.
-                    if let Some(agent) = c.claude {
+                    if let Some(agent) = child.agent {
                         let _ = kill(Pid::from_raw(-agent.as_raw()), Signal::SIGKILL);
                     }
-                    let _ = kill(c.pid, Signal::SIGKILL);
+                    let _ = kill(child.leader, Signal::SIGKILL);
                 }
                 return;
             }
-        if self.asleep {
-            self.tick_asleep();
-            return;
-        }
-        if self.child.is_none() {
-            return;
-        }
-        if let Some(c) = &mut self.child
-            && c.claude.is_none()
-        {
-            c.claude = child_of(c.pid);
-            self.status.child_pid = c.claude.map(|p| p.as_raw() as u32);
-        }
-        if self.agent == Agent::Pi {
-            self.tick_pi();
-            return;
-        }
-        if self.agent == Agent::Agy {
-            self.tick_agy();
-            return;
-        }
-
-        // Claude compacting the conversation on its own, as it does to an
-        // idle session before the prompt cache expires, is housekeeping, not
-        // use: its screen changes don't restart the idle clock. Undo a bump
-        // from its first frames if they were drawn before the hook ran.
-        let hooks = self.hooks();
-        let compacting = hooks.compacting(now());
-        if hooks.compact_started > self.compact_seen {
-            self.compact_seen = hooks.compact_started;
-            let ago = Duration::from_secs_f64((now() - hooks.compact_started).max(0.0));
-            let started = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
-            if self.last_input_at < hooks.compact_started && self.last_activity + BURST_GAP > started {
-                self.last_activity = self.prev_activity.min(self.last_activity);
+            Phase::Asleep(_) => {
+                self.tick_asleep();
+                return;
+            }
+            Phase::Gone => return,
+            Phase::Awake(c) => {
+                c.agent_pid();
+                self.status.child_pid = c.agent.map(|p| p.as_raw() as u32);
             }
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        // The footer under the prompt box (status line, notices) redraws on
-        // its own; only the conversation and the prompt count as activity.
-        detect::through_prompt_box(&self.parser.screen().contents()).hash(&mut h);
-        let hash = h.finish();
-        if hash != self.screen_hash {
-            self.screen_hash = hash;
-            if !compacting {
-                if self.last_change.elapsed() >= BURST_GAP {
-                    self.prev_activity = self.last_activity;
+        self.cfg = Config::load();
+        match self.kind {
+            Agent::Claude => {
+                let hooks = self.hooks();
+                if let Some(id) = self.child().and_then(|c| Self::claude_session_id(c, &hooks)) {
+                    self.status.session_id = Some(id);
                 }
-                self.last_activity = self.last_activity.max(self.last_output);
             }
-            self.last_change = Instant::now();
-            self.status.held_by = None; // re-evaluated once idle again
-        }
-        if let Some(id) = self.claude_session_id(&hooks) {
-            self.status.session_id = Some(id);
+            Agent::Pi => {
+                let st = self.pi_state();
+                self.pi_seen_event = self.pi_seen_event.max(st.last_event);
+                if st.session_id.is_some() {
+                    self.status.session_id = st.session_id;
+                }
+            }
+            Agent::Agy => self.refresh_agy(),
+            Agent::Other => {}
         }
         self.status.title = self.title();
-        self.cfg = Config::load();
-        let idle = self.last_activity.elapsed().as_secs_f64();
-        if idle >= self.cfg.idle_minutes * 60.0 {
+        let used = self.last_used();
+        if now() - used >= self.cfg.idle_minutes * 60.0 {
             self.try_hibernate(false);
+        } else {
+            self.status.held_by = None; // checked once idle long enough
         }
-        self.status.since = now() - idle;
+        self.status.since = used;
         self.status.save();
+        self.report_outer();
     }
 
-    /// The conversation this claude shows: Claude's own record for the
-    /// process (which follows the agents panel switching conversations
-    /// without a SessionStart), else the last SessionStart hook.
-    fn claude_session_id(&self, hooks: &HookState) -> Option<String> {
-        self.child
-            .as_ref()
-            .and_then(|c| c.claude)
-            .and_then(|p| crate::state::claude_registry(p.as_raw() as u32))
-            .and_then(|r| r["sessionId"].as_str().map(str::to_string))
-            .or_else(|| hooks.session_id.clone())
-    }
-
-    /// Whether a Claude draft keeps the session awake, and why.
-    fn claude_draft_hold(&self) -> Option<String> {
-        let held = Some("unsent text in the prompt".to_string());
-        if !self.cfg.sleep_with_draft {
-            return held;
+    /// Tell the terminal we run in how to bring this session back, when that
+    /// changed. Between the agent's writes, never inside an escape sequence
+    /// it is in the middle of.
+    fn report_outer(&mut self) {
+        if self.outer_token.is_none() || self.last_output.elapsed() < Duration::from_millis(200) {
+            return;
         }
-        let Some(report) = draft::ClaudeReport::load(&draft::out_path(self.me)) else {
-            return held; // the mod isn't reporting (an older Claude, mods off)
-        };
-        if report.at / 1000.0 < self.last_input_at {
-            return Some("typing".into()); // keys the mod hasn't seen yet
+        let want = self.outer_command();
+        if want == self.outer_sent {
+            return;
         }
-        draft::unrestorable(&report.text).map(|why| format!("unsent text in the prompt ({why})"))
-    }
-
-    /// The draft as last reported: read just before stopping the agent
-    /// (which held_by checked is newer than the last key), and for pi again
-    /// once it exited, from its shutdown report.
-    fn last_draft(&self) -> Option<String> {
-        let text = match self.agent {
-            Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me))?.text,
-            Agent::Pi => self.pi_state().draft_text,
-            Agent::Agy => match agy::prompt(self.parser.screen())? {
-                agy::Prompt::Draft(t) => t,
-                _ => return None,
-            },
-        };
-        (!text.trim().is_empty()).then_some(text)
-    }
-
-    /// While waking with a draft: put back yet, or given up on (and pasted).
-    fn draft_restored(&self) -> Option<bool> {
-        let restored = match self.agent {
-            Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me)).map_or(0.0, |r| r.restored),
-            Agent::Pi => self.pi_state().draft_restored,
-            Agent::Agy => -1.0, // agy has no way to put it back: paste it
-        };
-        (restored != 0.0).then_some(restored > 0.0)
-    }
-
-    /// agy's idle clock runs from the last key typed and the last time it
-    /// reported working over OSC 7501.
-    /// Screen redraws (spinners, the footer) are not use.
-    fn tick_agy(&mut self) {
-        // Working is use; waiting on the user is not, but holds it awake
-        // (agy_held_by), so `status` shows why.
-        let report = self.parser.callbacks().agy.clone().unwrap_or_default();
-        if report.state == "working" {
-            self.last_activity = Instant::now();
-            // Includes waiting on its background tasks and subagents.
-            self.status.held_by = Some("agy working".into());
-        } else if self.status.held_by.as_deref() == Some("agy working") {
-            self.status.held_by = None; // re-evaluated once idle long enough
+        if let Some(token) = &self.outer_token {
+            out(&outer_report(token, self.me, want.as_ref()));
         }
-        // The conversation agy shows follows /resume and /new; look it up
-        // now and then, and fetch the title of a new one.
+        self.outer_sent = want;
+    }
+
+    /// The command that brings this session back from a fresh shell: through
+    /// the shim, so it comes back under the wrapper.
+    fn outer_command(&self) -> Option<proto::Resume> {
+        let mut argv = vec![self.name.clone()];
+        let mut cwd = Some(self.cwd.clone());
+        match self.kind {
+            Agent::Other => return self.resume.clone(),
+            Agent::Pi => {
+                let r = self.resume.as_ref()?;
+                argv.extend(pi::resume_args(&self.args));
+                let session = pi::session_args(&r.argv, &argv)?;
+                argv.extend(session);
+                cwd = r.cwd.clone();
+            }
+            Agent::Claude => {
+                let id = self.status.session_id.clone()?;
+                // A worktree session resumes in the worktree, which only the
+                // conversation knows: not reported.
+                let worktree = self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="));
+                if worktree || crate::state::transcript_path(&id).is_none() {
+                    return None;
+                }
+                argv.extend(args::for_resume(&self.args, None, &self.hooks().added_dirs));
+                argv.extend(["--resume".to_string(), id]);
+            }
+            Agent::Agy => {
+                let id = self.status.session_id.clone()?;
+                argv.extend(agy::resume_args(&self.args, None));
+                argv.push(format!("--conversation={id}"));
+            }
+        }
+        Some(proto::Resume { argv, cwd, pid: self.me })
+    }
+
+    /// The conversation agy shows follows /resume and /new: look it up now and
+    /// then, and fetch the title of a new one.
+    fn refresh_agy(&mut self) {
         let every = if self.status.session_id.is_none() { Duration::ZERO } else { Duration::from_secs(30) };
-        let stale = self.agy_checked.is_none_or(|t| t.elapsed() >= every);
-        if let Some(pid) = self.child.as_ref().and_then(|c| c.claude)
-            && stale
-        {
-            self.agy_checked = Some(Instant::now());
-            if let [id] = agy::open_conversations(pid.as_raw() as u32).as_slice() {
-                // agy names a conversation a little after it starts; asking
-                // runs a second agy, so not more than every few minutes.
-                let changed = self.status.session_id.as_deref() != Some(id);
-                let untitled = self.agy_title.as_ref().is_none_or(|(t, _)| t != id);
-                let due = self.agy_title_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
-                if changed || (untitled && due) {
-                    self.agy_title_at = Some(Instant::now());
-                    let t = agy::title(&self.real, id).unwrap_or_default();
-                    self.agy_title = (!t.is_empty()).then(|| (id.clone(), t));
-                }
-                self.status.session_id = Some(id.clone());
+        if self.agy_checked.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        let Some(pid) = self.child().and_then(|c| c.agent) else { return };
+        self.agy_checked = Some(Instant::now());
+        if let [id] = agy::open_conversations(pid.as_raw() as u32).as_slice() {
+            // agy names a conversation a little after it starts; asking runs a
+            // second agy, so not more than every few minutes.
+            let changed = self.status.session_id.as_deref() != Some(id);
+            let untitled = self.agy_title.as_ref().is_none_or(|(t, _)| t != id);
+            let due = self.agy_title_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
+            if changed || (untitled && due) {
+                self.agy_title_at = Some(Instant::now());
+                let t = agy::title(&self.real, id).unwrap_or_default();
+                self.agy_title = (!t.is_empty()).then(|| (id.clone(), t));
             }
+            self.status.session_id = Some(id.clone());
         }
-        self.status.title = self.title();
-        self.cfg = Config::load();
-        let idle = self.last_activity.elapsed().as_secs_f64();
-        if idle >= self.cfg.idle_minutes * 60.0 {
-            self.try_hibernate(false);
-        }
-        self.status.since = now() - idle;
-        self.status.save();
     }
 
-    /// Why agy must stay awake, from its reports, process tree and screen.
-    fn agy_held_by(&self) -> Option<String> {
-        let Some(pid) = self.child.as_ref().and_then(|c| c.claude).map(|p| p.as_raw() as u32) else {
-            return Some("agy not started yet".into());
-        };
-        let report = self.parser.callbacks().agy.clone();
-        let Some(report) = report else {
-            return Some("agy has not reported its state (needs agy 1.4+)".into());
-        };
-        if !report.idle() {
-            return Some(match (report.state.as_str(), report.kind.as_str()) {
-                ("blocked", "") => "agy waiting on you".into(),
-                ("blocked", k) => format!("agy waiting on you ({k})"),
-                (s, _) => format!("agy {s}"),
-            });
-        }
-        if agy::remote_control(&self.args) {
-            return Some("Remote Control is on".into());
-        }
-        let ids = agy::open_conversations(pid);
-        match ids.as_slice() {
-            [] => return Some("no saved conversation yet".into()),
-            [id] if self.status.session_id.as_deref() != Some(id) => return Some("conversation changed; re-checking".into()),
-            [_] => {}
-            _ => return Some("several conversations open".into()),
-        }
-        if let Some(w) = agy::tool_processes(pid).first() {
-            return Some(format!("running {w}"));
-        }
-        match agy::prompt(self.parser.screen()) {
-            None => return Some("agy dialog or picker open".into()),
-            Some(agy::Prompt::Unknown) => return Some("unrecognized text in the prompt".into()),
-            Some(agy::Prompt::Draft(_)) if !self.cfg.sleep_with_draft => return Some("unsent text in the prompt".into()),
-            _ => {}
-        }
-        if agy::mode(self.parser.screen()).is_none() {
-            return Some("permission mode not shown".into());
-        }
-        None
-    }
-
-    /// pi's idle clock runs from the last key typed and the last thing the
-    /// extension reported (a prompt, a run ending, compaction), not from the
-    /// screen: pi's footer and prompt-cache refreshes are not use.
-    fn tick_pi(&mut self) {
-        let st = self.pi_state();
-        if st.last_event > self.pi_seen_event {
-            self.pi_seen_event = st.last_event;
-            let ago = Duration::from_secs_f64((now() - st.last_event).max(0.0));
-            let at = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
-            self.last_activity = self.last_activity.max(at);
-            self.status.held_by = None; // re-evaluated once idle again
-        }
-        if st.busy || st.compacting || st.dialogs > 0 {
-            self.last_activity = Instant::now();
-        }
-        if st.session_id.is_some() {
-            self.status.session_id = st.session_id.clone();
-        }
-        self.status.title = self.title();
-        self.cfg = Config::load();
-        let idle = self.last_activity.elapsed().as_secs_f64();
-        if idle >= self.cfg.idle_minutes * 60.0 {
-            self.try_hibernate(false);
-        }
-        self.status.since = now() - idle;
-        self.status.save();
-    }
-
-    /// Why the session cannot sleep right now, if anything.
+    /// Why the session cannot sleep right now, if anything. Only an agent
+    /// that has said it is at rest, with nothing else pending, may sleep.
     fn held_by(&self) -> Option<String> {
         if !self.cfg.enabled {
             return Some("disabled in config".into());
@@ -1325,29 +1394,42 @@ impl Session {
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
         }
-        // Keys just typed, or still queued, may not have reached the agent's
-        // own report yet.
-        if !self.to_agent.is_empty() || !self.replay_queue.is_empty() || now() - self.last_input_at < RECENT_INPUT_SECS {
+        let Phase::Awake(c) = &self.phase else { return Some("not awake".into()) };
+        // Keys just typed, or still queued, may not be in the agent's report yet.
+        if c.buffered() > 0 || now() - self.last_key < RECENT_INPUT_SECS {
             return Some("typing".into());
         }
-        // Not yet known which process is the agent: none of its checks can run.
-        let Some(agent_pid) = self.child.as_ref().and_then(|c| c.claude) else {
-            return Some(format!("{} not started yet", self.agent.name()));
+        let Some(agent) = c.agent else {
+            return Some(format!("{} not started yet", self.name));
         };
-        if self.agent == Agent::Agy {
-            return self.agy_held_by();
+        if let Some(why) = c.cb().status.held_by(&self.name) {
+            return Some(why);
         }
-        if self.agent == Agent::Pi {
-            let st = self.pi_state();
-            // A report from before the last key can't vouch for the editor.
-            if st.polled_at < self.last_input_at {
-                return Some("typing".into());
+        match self.kind {
+            Agent::Claude => self.claude_held_by(c, agent),
+            Agent::Pi => {
+                let st = self.pi_state();
+                // A report from before the last key can't vouch for the editor.
+                if st.polled_at < self.last_key {
+                    return Some("typing".into());
+                }
+                st.held_by(self.cfg.sleep_with_draft)
             }
-            if let Some(why) = st.held_by(self.cfg.sleep_with_draft) {
-                return Some(why);
+            Agent::Agy => self.agy_held_by(c, agent),
+            Agent::Other => {
+                if self.resume.is_none() {
+                    Some(format!("{} has not reported how to resume it (OSC 7577)", self.name))
+                } else if self.last_key > c.cb().status.changed_at {
+                    // Nothing says whether that left text in its prompt.
+                    Some("typed since its last report".into())
+                } else {
+                    None
+                }
             }
-            return None;
         }
+    }
+
+    fn claude_held_by(&self, c: &Child, agent: Pid) -> Option<String> {
         if !self.track_timers {
             return Some("--settings passed; cannot track timers".into());
         }
@@ -1356,17 +1438,14 @@ impl Session {
         if hooks.session_starts == 0 {
             return Some("hooks not reporting".into());
         }
-        let Some(id) = self.claude_session_id(&hooks) else {
+        let Some(id) = Self::claude_session_id(c, &hooks) else {
             return Some("no session id yet".into());
         };
-        let id = id.as_str();
         // What a wake resumes must be what is on screen now.
-        if self.status.session_id.as_deref() != Some(id) {
+        if self.status.session_id.as_deref() != Some(id.as_str()) {
             return Some("conversation changed; re-checking".into());
         }
-        // Resuming needs the saved conversation; a session can also switch to
-        // another one (Claude's agents panel) without a new SessionStart.
-        if crate::state::transcript_path(id).is_none() {
+        if crate::state::transcript_path(&id).is_none() {
             return Some("no saved conversation for this session".into());
         }
         let timers = hooks.pending_timers();
@@ -1378,65 +1457,109 @@ impl Session {
         }
         // Remote Control reaches the session through this process, from
         // claude.ai or the phone; asleep, it would show as offline.
-        if crate::state::claude_registry(agent_pid.as_raw() as u32)
-            .is_some_and(|r| r["bridgeSessionId"].is_string())
-        {
+        if crate::state::claude_registry(agent.as_raw() as u32).is_some_and(|r| r["bridgeSessionId"].is_string()) {
             return Some("Remote Control is on".into());
         }
-        let d = self.detect();
-        if d.state != detect::State::Idle {
-            let state = format!("{:?}", d.state).to_lowercase();
-            return Some(match d.rule {
-                Some(rule) => format!("claude {state} ({rule})"),
-                None => format!("claude {state}"),
-            });
-        }
-        // An unknown screen also reads as idle: only sleep with the prompt
-        // box in view, not under a dialog or panel the rules don't know.
-        let text = self.screen_text();
+        // Claude reports idle with a picker or dialog open (/model, /resume):
+        // only sleep with its own prompt in view.
+        let text = c.screen_text();
         let Some(body) = detect::prompt_box_body(&text).filter(|_| at_prompt(&text)) else {
             return Some("no prompt box on screen".into());
         };
-        // Unless the prompt box is visibly empty, assume a draft is waiting.
-        // With the mod's report of the box, newer than the last key, the
-        // draft sleeps and comes back with the session.
-        if !detect::prompt_is_empty(body) || self.last_input_at > hooks.last_submit {
-            let report_empty = draft::ClaudeReport::load(&draft::out_path(self.me))
-                .is_some_and(|r| r.at / 1000.0 >= self.last_input_at && r.text.trim().is_empty());
-            if !report_empty && let Some(why) = self.claude_draft_hold() {
-                return Some(why);
+        match draft::ClaudeReport::load(&draft::out_path(self.me)) {
+            // The mod's view of the prompt box, newer than the last key.
+            Some(r) if r.at / 1000.0 >= self.last_key => {
+                if r.text.trim().is_empty() {
+                    None
+                } else if !self.cfg.sleep_with_draft {
+                    Some("unsent text in the prompt".into())
+                } else {
+                    draft::unrestorable(&r.text).map(|why| format!("unsent text in the prompt ({why})"))
+                }
             }
+            Some(_) => Some("typing".into()), // keys the mod hasn't seen yet
+            // No mod (an older Claude, mods off): only a visibly empty box
+            // with nothing typed since the last prompt went in.
+            None if detect::prompt_is_empty(body) && self.last_key <= hooks.last_submit => None,
+            None => Some("unsent text in the prompt".into()),
         }
-        match has_tool_processes(agent_pid) {
-            Some(false) => None,
-            Some(true) => Some("background shell".into()),
-            None => Some("could not list processes".into()),
+    }
+
+    /// What agy doesn't report: its conversation, Remote Control, and the
+    /// prompt box, read off the screen.
+    fn agy_held_by(&self, c: &Child, agent: Pid) -> Option<String> {
+        if agy::remote_control(&self.args) {
+            return Some("Remote Control is on".into());
         }
+        match agy::open_conversations(agent.as_raw() as u32).as_slice() {
+            [] => return Some("no saved conversation yet".into()),
+            [id] if self.status.session_id.as_deref() != Some(id) => return Some("conversation changed; re-checking".into()),
+            [_] => {}
+            _ => return Some("several conversations open".into()),
+        }
+        let screen = c.parser.screen();
+        match agy::prompt(screen) {
+            None => return Some("agy dialog or picker open".into()),
+            Some(agy::Prompt::Unknown) => return Some("unrecognized text in the prompt".into()),
+            Some(agy::Prompt::Draft(_)) if !self.cfg.sleep_with_draft => return Some("unsent text in the prompt".into()),
+            _ => {}
+        }
+        if agy::mode(screen).is_none() {
+            return Some("permission mode not shown".into());
+        }
+        None
+    }
+
+    /// The draft as last reported: read just before stopping the agent (which
+    /// `held_by` checked is newer than the last key), and for pi again once it
+    /// exited, from its shutdown report. agy's comes off its screen.
+    fn last_draft(&self, screen: Option<&vt100::Screen>) -> Option<String> {
+        let text = match self.kind {
+            Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me))?.text,
+            Agent::Pi => self.pi_state().draft_text,
+            Agent::Agy => match agy::prompt(screen?)? {
+                agy::Prompt::Draft(t) => t,
+                _ => return None,
+            },
+            Agent::Other => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// While waking with a draft: put back yet, or given up on (and pasted).
+    fn draft_restored(&self) -> Option<bool> {
+        let restored = match self.kind {
+            Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me)).map_or(0.0, |r| r.restored),
+            Agent::Pi => self.pi_state().draft_restored,
+            Agent::Agy | Agent::Other => -1.0, // no way to put it back: paste it
+        };
+        (restored != 0.0).then_some(restored > 0.0)
     }
 
     /// While asleep, compact the conversation when Claude would have, had it
     /// stayed open: one headless `/compact` before the prompt cache expires.
     fn tick_asleep(&mut self) {
-        if let Some((child, _)) = &mut self.compactor {
+        let Phase::Asleep(a) = &mut self.phase else { return };
+        if let Some((child, _)) = &mut a.compactor {
             let Ok(Some(exit)) = child.try_wait() else { return };
             log(&format!("compaction finished: {exit}"));
-            self.compactor = None; // releases the lock
-            self.status.held_by = None;
+            a.compactor = None; // releases the lock
             if exit.success() {
-                self.compacted_at = Some(now());
-                self.draw_sleep_screen();
+                a.compacted_at = Some(now());
             }
+            self.status.held_by = None;
+            self.draw_sleep_screen();
             self.status.save();
             return;
         }
-        let Some(plan) = &self.compact_plan else { return };
+        let Some(plan) = &a.compact_plan else { return };
         let t = now();
         if t < plan.at {
             return;
         }
         self.cfg = Config::load();
         if t > plan.deadline || !self.cfg.compact_while_asleep {
-            self.compact_plan = None;
+            a.compact_plan = None;
             return;
         }
         let Some(id) = self.status.session_id.clone() else { return };
@@ -1444,21 +1567,21 @@ impl Session {
         // compact. Or it was used there and closed: plan again.
         if crate::state::session_open_elsewhere(&id, None) {
             log("not compacting: the session is open elsewhere");
-            self.compact_plan = None;
+            a.compact_plan = None;
             return;
         }
         let cwd = match compact::plan(&id, &self.cwd) {
             Some(fresh) if fresh.at <= t => fresh.cwd,
             fresh => {
-                self.compact_plan = fresh;
+                a.compact_plan = fresh;
                 return;
             }
         };
         // Another session may hold the lock; try again next tick.
         if let Some(running) = compact::start(&self.real, &args::resume_args(&self.args), &id, &cwd) {
             log("compacting");
-            self.compactor = Some(running);
-            self.compact_plan = None;
+            a.compactor = Some(running);
+            a.compact_plan = None;
             self.status.held_by = Some("compacting".into());
             self.status.save();
         }
@@ -1467,7 +1590,9 @@ impl Session {
     /// Waking or exiting: a compaction still running is abandoned. Claude
     /// writes the compacted conversation only once it has the summary.
     fn stop_compacting(&mut self) {
-        let Some((mut child, _lock)) = self.compactor.take() else { return };
+        let Phase::Asleep(a) = &mut self.phase else { return };
+        a.compact_plan = None;
+        let Some((mut child, _lock)) = a.compactor.take() else { return };
         let pid = Pid::from_raw(child.id() as i32);
         let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGTERM); // its own session (setsid)
         for _ in 0..40 {
@@ -1483,143 +1608,95 @@ impl Session {
     }
 
     fn try_hibernate(&mut self, forced: bool) {
-        if self.asleep || self.waking.is_some() {
+        if !matches!(self.phase, Phase::Awake(_)) {
             return;
         }
-        let Some(child) = &self.child else { return };
-        if child.stopping_since.is_some() {
-            return;
-        }
-        self.status.held_by = self.held_by();
-        if let Some(why) = &self.status.held_by
-            && forced
-        {
-            log(&format!("sleep refused: {why}"));
-        }
-        if self.status.held_by.is_some() {
+        let why = self.held_by();
+        self.status.held_by = why.clone();
+        if let Some(why) = why {
             if forced {
-                self.status.refused = Some((now(), self.status.held_by.clone().unwrap_or_default()));
+                log(&format!("sleep refused: {why}"));
+                self.status.refused = Some((now(), why));
                 self.status.save();
             }
             return;
         }
-        let pid = child.pid;
-        self.status.freed_kb = rss_kb(pid) + child.claude.map(rss_kb).unwrap_or(0);
-        self.draft = if self.cfg.sleep_with_draft { self.last_draft() } else { None };
-        if self.agent == Agent::Agy {
-            let id = self.status.session_id.clone().unwrap_or_default();
-            if self.agy_title.as_ref().is_none_or(|(t, _)| *t != id)
-                && let Some(t) = agy::title(&self.real, &id)
-            {
-                self.agy_title = Some((id.clone(), t));
+        let Some((leader, agent)) = self.child().map(|c| (c.leader, c.agent)) else { return };
+        self.status.freed_kb = rss_kb(leader) + agent.map(rss_kb).unwrap_or(0);
+        self.draft = if self.cfg.sleep_with_draft { self.last_draft(self.child().map(|c| c.parser.screen())) } else { None };
+        match self.kind {
+            Agent::Agy => {
+                let id = self.status.session_id.clone().unwrap_or_default();
+                if self.agy_title.as_ref().is_none_or(|(t, _)| *t != id)
+                    && let Some(t) = agy::title(&self.real, &id)
+                {
+                    self.agy_title = Some((id.clone(), t));
+                }
+                let mode = self.child().and_then(|c| agy::mode(c.parser.screen()));
+                self.agy_resume = Some((id, mode));
             }
-            self.agy_resume = Some((id, agy::mode(self.parser.screen())));
-        }
-        if self.agent == Agent::Pi {
-            let st = self.pi_state();
-            let cwd = st.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
-            self.pi_resume = st.session_file.map(|f| (f, cwd));
-            self.status.session_id = st.session_id.or(self.status.session_id.take());
+            Agent::Pi => {
+                let st = self.pi_state();
+                let cwd = st.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
+                self.pi_resume = st.session_file.map(|f| (f, cwd));
+                self.status.session_id = st.session_id.or(self.status.session_id.take());
+            }
+            Agent::Claude | Agent::Other => {}
         }
         self.status.title = self.title();
         // The steps above take time (agy's title, process lists): look again.
-        self.pump_output(&mut vec![0u8; 64 * 1024]);
+        self.pump_output();
         if let Some(why) = self.held_by() {
             log(&format!("sleep called off: {why}"));
             self.status.held_by = Some(why);
             self.draft = None;
             return;
         }
-        if let Some(c) = &mut self.child {
-            c.stopping_since = Some(Instant::now());
-        }
-        let _ = kill(pid, Signal::SIGTERM);
-    }
-
-    /// Write input held during a resume. Claude reads text and Enter arriving
-    /// in one chunk as a paste, where Enter is a newline rather than submit, so
-    /// each Enter goes in its own write after a pause, as if typed.
-    ///
-    /// Before each Enter, look at the screen: if the text went into Claude's
-    /// agents panel instead of the prompt (keyboard focus can sit on the panel
-    /// with nothing on screen showing it), Enter would start a background agent
-    /// task. Close the panel and drop the rest rather than submit there.
-    fn replay(&mut self, data: &[u8]) {
-        let (mut start, mut i) = (0, 0);
-        while i < data.len() {
-            let Some(enter) = ENTERS.iter().find(|e| data[i..].starts_with(e)) else {
-                i += 1;
-                continue;
-            };
-            if start < i {
-                self.replay_queue.push_back(data[start..i].to_vec());
+        match std::mem::replace(&mut self.phase, Phase::Gone) {
+            Phase::Awake(child) => {
+                let _ = kill(child.leader, Signal::SIGTERM);
+                self.phase = Phase::Stopping { child, since: Instant::now(), keys: vec![], wake: false };
             }
-            self.replay_queue.push_back(enter.to_vec());
-            i += enter.len();
-            start = i;
+            other => self.phase = other,
         }
-        if start < data.len() {
-            self.replay_queue.push_back(data[start..].to_vec());
-        }
-        self.step_replay();
-    }
-
-    /// Feed the replay to the agent without blocking: text goes on the write
-    /// queue at once; an Enter waits until the text before it was taken and
-    /// a moment has passed, then (Claude) checks focus isn't on the agents
-    /// panel, where Enter would start a background task instead.
-    fn step_replay(&mut self) {
-        while let Some(front) = self.replay_queue.front() {
-            if !ENTERS.contains(&front.as_slice()) {
-                let chunk = self.replay_queue.pop_front().unwrap_or_default();
-                self.to_agent.extend_from_slice(&chunk);
-                self.replay_next_at = Some(Instant::now() + REPLAY_ENTER_GAP);
-                continue;
-            }
-            if !self.to_agent.is_empty() || self.replay_next_at.is_some_and(|t| Instant::now() < t) {
-                break; // after the text is in and has been drawn
-            }
-            if self.agent == Agent::Claude && agents_panel_open(&self.screen_text()) {
-                // Close it; keep the rest as text to see, never submitted there.
-                self.to_agent.extend_from_slice(b"\x1b");
-                let rest: Vec<u8> = self.replay_queue.drain(..).filter(|c| !ENTERS.contains(&c.as_slice())).flatten().collect();
-                self.to_agent.extend_from_slice(&rest);
-                break;
-            }
-            let enter = self.replay_queue.pop_front().unwrap_or_default();
-            self.to_agent.extend_from_slice(&enter);
-            self.replay_next_at = Some(Instant::now() + REPLAY_ENTER_GAP);
-        }
-        self.flush_to_agent();
     }
 
     fn draw_sleep_screen(&self) {
         let title = &printable(&self.status.title);
+        let compacted_at = match &self.phase {
+            Phase::Asleep(a) => a.compacted_at,
+            _ => None,
+        };
         let mut s = String::new();
-        // Undo the modes claude left on: kitty keyboard, bracketed paste,
-        // mouse reporting, alternate screen; then show the cursor and clear.
+        // Undo the modes the agent left on, then show the cursor and clear.
         s.push_str(RESET_MODES);
         s.push_str("\x1b[2J\x1b[H");
         s.push_str(&format!("\x1b]0;💤 {title}\x07"));
         let since = chrono_like(self.status.since);
         let freed = if self.status.freed_kb > 0 { format!(" · freed {} MB", self.status.freed_kb / 1024) } else { String::new() };
         let cols = winsize().ws_col as usize;
+        let session = self.status.session_id.as_deref().map(|id| format!("  session {id}")).unwrap_or_default();
         for line in [
             String::new(),
             format!("  💤  hibernated — {title}"),
             String::new(),
-            format!("  session {}", self.status.session_id.as_deref().unwrap_or("?")),
+            session,
             format!("  asleep since {since}{freed}"),
-            self.compacted_at.map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t))).unwrap_or_default(),
+            compacted_at.map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t))).unwrap_or_default(),
             String::new(),
         ]
         .into_iter()
-        .chain(self.draft.as_deref().map(|d| {
-            let mut lines = vec!["  unsent draft, back in the prompt on wake:".to_string()];
-            lines.extend(draft::preview(d, cols, 8));
-            lines.push(String::new());
-            lines
-        }).unwrap_or_default())
+        .chain(
+            self.draft
+                .as_deref()
+                .map(|d| {
+                    let mut lines = vec!["  unsent draft, back in the prompt on wake:".to_string()];
+                    lines.extend(draft::preview(d, cols, 8));
+                    lines.push(String::new());
+                    lines
+                })
+                .unwrap_or_default(),
+        )
         .chain(["  press any key to resume".to_string()])
         {
             s.extend(line.chars().take(cols));
@@ -1628,15 +1705,18 @@ impl Session {
         out(s.as_bytes());
     }
 
-    /// Shown while claude resumes, with what has been typed so far so the
+    /// Shown while the agent resumes, with what has been typed so far so the
     /// keys visibly land somewhere.
     ///
-    /// Herdr reads Claude's state off the screen: a braille spinner title
-    /// and a `✻ …` status line count as working, so `herdr agent prompt
-    /// --wait` sees activity while the session resumes.
+    /// Herdr reads Claude's state off the screen: a braille spinner title and
+    /// a `✻ …` status line count as working, so `herdr agent prompt --wait`
+    /// sees activity while the session resumes.
     fn draw_waking_screen(&self) {
         let cols = winsize().ws_col as usize;
-        let held = self.waking.as_ref().map(|w| typed_preview(&w.held_input)).unwrap_or_default();
+        let held = match &self.phase {
+            Phase::Waking(w) => typed_preview(&w.held),
+            _ => String::new(),
+        };
         let mut s = format!("\x1b]0;⠂ {}\x07\x1b[2J\x1b[H\r\n✻ Resuming session…\r\n", printable(&self.status.title));
         if !held.is_empty() {
             // Keep the end of long input in view.
@@ -1649,71 +1729,114 @@ impl Session {
         out(s.as_bytes());
     }
 
-    fn wake(&mut self, held_input: Vec<u8>) {
-        let Some(id) = self.status.session_id.clone() else { return };
-        if (self.agent == Agent::Pi && self.pi_resume.is_none()) || (self.agent == Agent::Agy && self.agy_resume.is_none()) {
-            return;
-        }
-        log(&format!("wake input {:?}", String::from_utf8_lossy(&held_input)));
-        self.stop_compacting();
-        self.compact_plan = None;
-        self.asleep = false;
-        self.status.asleep = false;
-        self.status.freed_kb = 0;
-        let hooks = self.hooks();
-        let starts_before = hooks.session_starts;
-        let (argv, cwd) = match self.agent {
+    /// What to run to bring the agent back: program, arguments, directory.
+    fn resume_plan(&self) -> Option<(PathBuf, Vec<String>, Option<PathBuf>)> {
+        match self.kind {
             Agent::Claude => {
+                let id = self.status.session_id.clone()?;
+                let hooks = self.hooks();
                 let mut argv = args::for_resume(&self.args, self.resume_mode.as_deref(), &hooks.added_dirs);
                 argv.push("--resume".into());
                 // Started in a worktree (--worktree): resume there, not in the repo.
                 let worktree = self.args.iter().any(|a| a == "-w" || a == "--worktree" || a.starts_with("--worktree="));
                 let cwd = worktree.then(|| crate::state::transcript_path(&id).and_then(|t| compact::last_cwd(&t))).flatten();
                 argv.push(id);
-                (argv, cwd)
+                Some((self.real.clone(), argv, cwd))
             }
             Agent::Pi => {
-                let Some((file, cwd)) = self.pi_resume.clone() else { return };
-                // The next session_start in it is the resumed pi's.
-                let _ = std::fs::remove_file(PiState::path(self.me));
+                // The user's flags as before; the session from pi's own report
+                // (it follows /new, /resume and forks), else from the extension.
                 let mut argv = pi::resume_args(&self.args);
-                argv.push("--session".into());
-                argv.push(file);
-                (argv, Some(cwd))
+                match (&self.resume, &self.pi_resume) {
+                    (Some(r), _) => {
+                        argv.extend(pi::session_args(&r.argv, &argv)?);
+                        Some((self.real.clone(), argv, r.cwd.clone()))
+                    }
+                    (None, Some((file, cwd))) => {
+                        argv.extend(["--session".to_string(), file.clone()]);
+                        Some((self.real.clone(), argv, Some(cwd.clone())))
+                    }
+                    (None, None) => None,
+                }
             }
             Agent::Agy => {
-                let Some((id, mode)) = self.agy_resume.clone() else { return };
-                // The next report is the resumed agy's.
-                self.parser.callbacks_mut().agy = None;
-                self.agy_checked = None;
+                let (id, mode) = self.agy_resume.clone()?;
                 let mut argv = agy::resume_args(&self.args, mode.as_deref());
                 argv.push(format!("--conversation={id}"));
-                (argv, None)
+                Some((self.real.clone(), argv, None))
             }
+            Agent::Other => {
+                let r = self.resume.as_ref()?;
+                let (first, rest) = r.argv.split_first()?;
+                Some((self.resolve_program(first)?, rest.to_vec(), r.cwd.clone()))
+            }
+        }
+    }
+
+    /// The program a reported command names. The agent's own name is the
+    /// program we started (on PATH it may be a shim leading back to us).
+    fn resolve_program(&self, name: &str) -> Option<PathBuf> {
+        let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
+        if base == self.name {
+            return Some(self.real.clone());
+        }
+        if name.starts_with('/') {
+            return Some(PathBuf::from(name));
+        }
+        args::which(name)
+    }
+
+    fn wake(&mut self, held: Vec<u8>) {
+        let Some((program, argv, cwd)) = self.resume_plan() else {
+            log("wake: nothing to resume with");
+            if let Phase::Asleep(a) = &mut self.phase {
+                a.retry = held;
+            }
+            return;
         };
+        let failed = match &self.phase {
+            Phase::Asleep(a) => a.failed,
+            _ => return,
+        };
+        log(&format!("wake input {:?}", String::from_utf8_lossy(&held)));
+        self.stop_compacting();
+        self.status.asleep = false;
+        self.status.freed_kb = 0;
+        let starts_before = self.hooks().session_starts;
+        if self.kind == Agent::Pi {
+            // The next start in it is the resumed pi's.
+            let _ = std::fs::remove_file(PiState::path(self.me));
+        }
         match &self.draft {
             Some(d) => draft::write_in(self.me, d),
             None => {
                 let _ = std::fs::remove_file(draft::in_path(self.me));
             }
         }
-        log(&format!("resume with {argv:?}"));
-        self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false, ready: false, ready_for_exit: false, blocked: false });
-        self.draw_waking_screen();
-        if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
-            if let Some(w) = self.waking.take() {
-                self.retry_input = w.held_input;
+        log(&format!("resume with {program:?} {argv:?}"));
+        match self.spawn(&program, &argv, cwd.as_deref(), true) {
+            Ok(child) => {
+                self.phase = Phase::Waking(Waking {
+                    child,
+                    since: Instant::now(),
+                    starts_before,
+                    held,
+                    output: vec![],
+                    revealed: false,
+                    blocked: false,
+                    failed,
+                });
+                self.draw_waking_screen();
+                self.status.since = now();
             }
-            self.failed_wakes += 1;
-            log(&format!("resume could not start: {e:#}"));
-            self.asleep = true;
-            self.status.asleep = true;
-            self.draw_sleep_screen();
-            out(format!("\r\n  could not resume: {}\r\n  press a key to try again, Ctrl+C twice to quit\r\n", printable(&format!("{e:#}"))).as_bytes());
-            self.status.save();
-            return;
+            Err(e) => {
+                log(&format!("resume could not start: {e:#}"));
+                self.phase = Phase::Asleep(Asleep::new(held, failed + 1));
+                self.status.asleep = true;
+                self.draw_sleep_screen();
+                out(format!("\r\n  could not resume: {}\r\n  press a key to try again, Ctrl+C twice to quit\r\n", printable(&format!("{e:#}"))).as_bytes());
+            }
         }
-        self.status.since = now();
         self.status.save();
     }
 }
@@ -1790,9 +1913,6 @@ fn redact(msg: &str) -> String {
     .into_owned()
 }
 
-/// Enter as a terminal sends it: CR, or kitty-protocol CSI 13 u.
-const ENTERS: &[&[u8]] = &[b"\r", b"\x1b[13u", b"\x1b[13;1u"];
-
 /// Local "Oct 23 14:05" without pulling in a date crate.
 fn chrono_like(ts: f64) -> String {
     let t = ts as libc::time_t;
@@ -1808,12 +1928,31 @@ fn chrono_like(ts: f64) -> String {
 mod tests {
     use super::*;
 
+    fn keys(data: &[u8]) -> Vec<u8> {
+        split_input(data).1
+    }
+
     #[test]
-    fn focus_reports_are_not_keystrokes() {
-        assert!(without_terminal_reports(b"\x1b[I").is_empty());
-        assert!(without_terminal_reports(b"\x1b[O\x1b[I").is_empty());
-        assert_eq!(without_terminal_reports(b"\x1b[Ifix"), b"fix");
-        assert_eq!(without_terminal_reports(b"\x1b[A"), b"\x1b[A"); // arrow keys still wake
+    fn replies_are_not_keystrokes() {
+        assert!(keys(b"\x1b[I").is_empty());
+        assert!(keys(b"\x1b[O\x1b[I").is_empty());
+        assert_eq!(keys(b"\x1b[Ifix"), b"fix");
+        assert_eq!(keys(b"\x1b[A"), b"\x1b[A"); // arrow keys still wake
+        assert!(keys(b"\x1b[?997;1n").is_empty());
+        assert!(keys(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\").is_empty());
+        assert!(keys(b"\x1b]10;rgb:5858/6e6e/7575\x07").is_empty());
+        assert!(keys(b"\x1b[?1;2c\x1b[>1;10;0c").is_empty());
+        assert_eq!(keys(b"\x1b[?997;1na"), b"a");
+        assert_eq!(keys(b"\r"), b"\r");
+        assert_eq!(keys(b"\x1b"), b"\x1b");
+        // The replies themselves still reach the agent that asked.
+        assert_eq!(split_input(b"x\x1b]7501;?\x1b\\y").0, b"\x1b]7501;?\x1b\\");
+    }
+
+    #[test]
+    fn replay_splits_enters() {
+        assert_eq!(replay_chunks(b"hi\rthere\x1b[13u"), vec![b"hi".to_vec(), b"\r".to_vec(), b"there".to_vec(), b"\x1b[13u".to_vec()]);
+        assert_eq!(replay_chunks(b"abc"), vec![b"abc".to_vec()]);
     }
 
     #[test]
@@ -1851,5 +1990,28 @@ mod tests {
         assert!(!at_prompt(dialog));
         let panel = "────────\n❯ describe a task for a new session\n────────\n";
         assert!(!at_prompt(panel));
+    }
+
+    #[test]
+    fn reports_reach_the_status_records() {
+        let mut p = vt100::Parser::new_with_callbacks(nz(10), nz(40), 0, Cb::default());
+        p.process(b"\x1b]7501;?\x1b\\");
+        assert!(p.callbacks().queried);
+        p.process(b"hello\x1b]7501;state=working:app=claude-code\x07");
+        assert!(!p.callbacks().status.resting());
+        p.process(b"\x1b]7501;state=idle:app=claude-code\x1b\\");
+        assert!(p.callbacks().status.resting());
+        let token = p.callbacks().resume.token().to_string();
+        p.process(proto::sign(&format!("pid=5:time=1:argv={}", proto::b64("pi")), &token).as_bytes());
+        assert_eq!(p.callbacks().resume_reports.len(), 1);
+    }
+
+    #[test]
+    fn outer_reports_are_signed_and_clear_when_too_long() {
+        let r = proto::Resume { argv: vec!["pi".into(), "--session".into(), "x".into()], cwd: Some("/w".into()), pid: 9 };
+        let rep = String::from_utf8(outer_report("abcdefghijklmnopqrstuvwxyz", 77, Some(&r))).unwrap();
+        assert!(rep.starts_with("\x1b]7577;pid=77:time=") && rep.contains(":argv=cGk=,") && rep.contains(":cwd=L3c=:mac="));
+        let long = proto::Resume { argv: vec!["x".repeat(3000)], cwd: None, pid: 9 };
+        assert!(String::from_utf8(outer_report("abcdefghijklmnopqrstuvwxyz", 77, Some(&long))).unwrap().contains(":clear=1:mac="));
     }
 }

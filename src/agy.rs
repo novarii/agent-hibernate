@@ -1,16 +1,13 @@
 //! agy (the Antigravity CLI) support: the same wrapper, reading agy's own
 //! signals instead of hooks or an extension.
 //!
-//! - State: agy reports itself over OSC 7501 (`state=working|idle|done|
-//!   blocked:kind=…:app=antigravity`) on the terminal the wrapper owns. It
-//!   stays `working` while background tasks and subagents run. The wrapper
-//!   starts it with `AGY_CLI_OSC7501=on` so it reports without probing the
-//!   outer terminal first.
+//! - State: agy reports itself over OSC 7501 (proto.rs) on the terminal the
+//!   wrapper owns. It stays `working` while background tasks and subagents
+//!   run. The wrapper starts it with `AGY_CLI_OSC7501=on` so it reports
+//!   without probing first.
 //! - Conversation: agy holds `presence/<id>.lock` open for the conversation
 //!   it shows, which follows `/resume` and `/new`; waking runs
 //!   `agy --conversation=<id>`.
-//! - Work it started: tool commands run in their own process group on agy's
-//!   terminal; MCP servers stay in agy's group and never hold it.
 //! - Draft and permission mode: read off the screen. Typed text in the prompt
 //!   box is drawn in the default color, the placeholder in a color; the
 //!   footer names the mode (`auto · `, `plan · `, `accept-edits · `).
@@ -106,36 +103,6 @@ pub fn remote_control(args: &[String]) -> bool {
     false
 }
 
-/// The last OSC 7501 report.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Report {
-    pub state: String,
-    pub kind: String,
-}
-
-impl Report {
-    /// `state=blocked:kind=permission:app=antigravity:msg=…` (after `7501;`).
-    pub fn parse(params: &[&[u8]]) -> Option<Self> {
-        if params.first() != Some(&&b"7501"[..]) || params.len() < 2 {
-            return None;
-        }
-        let body = params[1..].iter().map(|p| String::from_utf8_lossy(p)).collect::<Vec<_>>().join(";");
-        let mut r = Report::default();
-        for kv in body.split(':') {
-            match kv.split_once('=') {
-                Some(("state", v)) => r.state = v.into(),
-                Some(("kind", v)) => r.kind = v.into(),
-                _ => {}
-            }
-        }
-        (!r.state.is_empty()).then_some(r)
-    }
-
-    pub fn idle(&self) -> bool {
-        matches!(self.state.as_str(), "idle" | "done" | "failed")
-    }
-}
-
 fn presence_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".gemini/antigravity-cli/presence")
 }
@@ -162,27 +129,6 @@ pub fn open_conversations(pid: u32) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
-}
-
-/// Commands agy runs for the agent (in their own process group); MCP
-/// servers share agy's group.
-pub fn tool_processes(pid: u32) -> Vec<String> {
-    let failed = || vec!["(could not list processes)".to_string()];
-    let Some(o) = Command::new("ps").args(["-ww", "-A", "-o", "pid=,ppid=,pgid=,args="]).output().ok().filter(|o| o.status.success()) else {
-        return failed();
-    };
-    let text = String::from_utf8_lossy(&o.stdout);
-    let rows: Vec<(u32, u32, u32, String)> = text
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.split_whitespace();
-            let (p, pp, g) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-            let args = l.split_whitespace().skip(3).collect::<Vec<_>>().join(" ");
-            Some((p, pp, g, args))
-        })
-        .collect();
-    let Some(group) = rows.iter().find(|r| r.0 == pid).map(|r| r.2) else { return failed() };
-    rows.iter().filter(|r| r.1 == pid && r.2 != group).map(|r| r.3.chars().take(40).collect()).collect()
 }
 
 fn is_rule(line: &str) -> bool {
@@ -346,16 +292,6 @@ mod tests {
         assert!(!interactive(&["-p", "hello"]));
         assert!(!interactive(&["conversations", "list"]));
         assert!(!interactive(&["--remote-agent"]));
-    }
-
-    #[test]
-    fn parses_osc_7501() {
-        let r = Report::parse(&[b"7501", b"state=blocked:kind=permission:app=antigravity:msg=VHJ1c3Q/"]).unwrap();
-        assert_eq!((r.state.as_str(), r.kind.as_str()), ("blocked", "permission"));
-        assert!(Report::parse(&[b"7501", b"state=done:app=antigravity:msg=aGk="]).unwrap().idle());
-        assert!(!Report::parse(&[b"7501", b"state=working:app=antigravity"]).unwrap().idle());
-        assert_eq!(Report::parse(&[b"7501", b"?"]), None);
-        assert_eq!(Report::parse(&[b"8", b"x"]), None);
     }
 
     fn parser(rows: u16, cols: u16) -> vt100::Parser {

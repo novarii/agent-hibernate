@@ -16,6 +16,7 @@ mod hook;
 mod leader;
 mod migrate;
 mod pi;
+mod proto;
 mod retry;
 mod session;
 mod state;
@@ -33,6 +34,9 @@ usage:
   agent-hibernate pi [args...]      same, without the shim
   agy [args...]                      via the `agy` shim: the same for agy (Antigravity CLI)
   agent-hibernate agy [args...]     same, without the shim
+  agent-hibernate wrap -- <program> [args...]
+                                     any program that reports its state (OSC 7501)
+                                     and how to resume it (OSC 7577)
   agent-hibernate status [--json|--watch]  wrapped sessions, their state and memory
   agent-hibernate sleep <pid|id|pane|--current|all>  hibernate now (if nothing holds it awake)
   agent-hibernate wake <pid|id|pane|--current|all>   resume a hibernated session
@@ -74,6 +78,23 @@ fn agy_shim(args: Vec<String>) -> anyhow::Result<i32> {
         anyhow::bail!("exec {}: {err}", real.display());
     }
     session::Session::new(session::Agent::Agy, real, args)?.run()
+}
+
+/// `wrap -- <program> [args]`: a program that speaks both protocols.
+fn wrap(args: Vec<String>) -> anyhow::Result<i32> {
+    let args: Vec<String> = match args.first().map(String::as_str) {
+        Some("--") => args[1..].to_vec(),
+        _ => args,
+    };
+    let (program, rest) = args.split_first().ok_or_else(|| anyhow::anyhow!("usage: agent-hibernate wrap -- <program> [args...]"))?;
+    let real = if program.contains('/') { Some(std::path::PathBuf::from(program)) } else { args::which(program) };
+    let real = real.filter(|p| p.is_file()).ok_or_else(|| anyhow::anyhow!("{program} not found"))?;
+    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    if !tty {
+        let err = retry::exec(std::process::Command::new(&real).args(rest));
+        anyhow::bail!("exec {}: {err}", real.display());
+    }
+    session::Session::new(session::Agent::Other, real, rest.to_vec())?.run()
 }
 
 /// Exec the real agent with arguments as given; only for shim names.
@@ -120,6 +141,7 @@ fn main() {
             "run" => shim(tail),
             "pi" => pi_shim(tail),
             "agy" => agy_shim(tail),
+            "wrap" => wrap(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
             "__migrate-later" if tail.len() == 2 => Ok(migrate::run_later(&tail[0], &tail[1])),
             "__detect" => {

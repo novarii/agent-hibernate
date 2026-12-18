@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::args::{for_resume, shell_quote};
 use crate::detect;
-use crate::session::{has_tool_processes, log};
+use crate::session::log;
 use crate::state::{HookState, now, transcript_path};
 
 struct Opts {
@@ -294,6 +294,19 @@ fn check(agent: &Value, later: bool) -> Verdict {
     })
 }
 
+/// Background Bash/Monitor commands run as `bash -c source
+/// .../shell-snapshots/...` under claude; MCP servers do not. `None` when
+/// the process list can't be read. For `migrate`, which looks at a claude
+/// that isn't ours and so has no status reports to go by.
+fn has_tool_processes(pid: nix::unistd::Pid) -> Option<bool> {
+    // -ww: never cut the command line to the terminal width (Linux procps).
+    let o = std::process::Command::new("ps").args(["-ww", "-A", "-o", "ppid=,args="]).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+        let mut it = l.split_whitespace();
+        it.next() == Some(&pid.to_string()) && l.contains("shell-snapshots")
+    }))
+}
+
 // ---------------------------------------------------------------- the move
 
 fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -493,6 +506,7 @@ pub fn preview() -> Result<usize> {
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
+    detect::refresh_in_background();
     let o = parse(args)?;
     let shim = match shim() {
         Ok(shim) => Some(shim),
