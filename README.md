@@ -53,8 +53,7 @@ This puts `claude`, `pi` and `agy` shims (for whichever you have installed)
 ahead of the real binaries on your PATH. Open a new shell and use them as
 before. Non-interactive runs like `claude -p` go straight to the real binary.
 
-Sessions that were already running aren't covered until they restart. Inside
-[herdr](https://herdr.dev), `agent-hibernate migrate` moves them over in place.
+Sessions that were already running aren't covered until they restart.
 
 ## When a session sleeps
 
@@ -90,7 +89,7 @@ agent-hibernate wrap -- <program>    any program that speaks both protocols
 agent-hibernate sleep <pid|id|all>   hibernate now
 agent-hibernate wake  <pid|id|all>   resume without switching tabs
 agent-hibernate status --watch       live view
-agent-hibernate migrate [--dry-run]  herdr: move running agents under the wrapper
+agent-hibernate migrate [--dry-run]  legacy herdr TUI: move running agents under the wrapper
 agent-hibernate config               show settings
 agent-hibernate uninstall
 ```
@@ -140,10 +139,12 @@ just before the prompt cache expires. A sleeping session can't do that, so
 agent-hibernate runs `claude -p --resume <id> /compact` at the same point,
 using Claude's own thresholds.
 
-In herdr, sleeping agents keep their name, show a 💤 label and wake on
-`herdr agent prompt`. herdr users can install it as a plugin instead
-(needs `cargo`): `herdr plugin install novarii/agent-hibernate`, then run
-**Set up the agent-hibernate shim** once.
+In [Herdr](https://herdr.dev), sessions show up as agents as usual. A
+sleeping one is labelled `hibernated=1` on its terminal, which a Herdr mod can
+read to show it as asleep, and `hc send` to it wakes it and delivers the
+message. The older `herdr` TUI has a plugin (`herdr plugin install
+novarii/agent-hibernate`) and `agent-hibernate migrate`; neither is needed
+with herdr-core.
 
 ## Limitations
 
@@ -177,7 +178,7 @@ shims so your existing PATH line keeps working, and sees sessions still running
 under the old binary. Keep the old `claude-hibernate` binary until those
 sessions have woken or exited.
 
-With the herdr plugin, replace it: `herdr plugin uninstall novarii.claude-hibernate`,
+With the legacy herdr TUI plugin, replace it: `herdr plugin uninstall novarii.claude-hibernate`,
 then install the new one as above.
 
 ---
