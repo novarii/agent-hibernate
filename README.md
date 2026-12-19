@@ -12,7 +12,7 @@
 
 [Install](#install) · [When a session sleeps](#when-a-session-sleeps) · [Commands](#commands) · [How it works](#how-it-works) · [Limitations](#limitations)
 
-<a href="assets/demo.mp4"><img src="assets/demo.gif" alt="50 idle Claude Code sessions drop from 15 GB of RAM to 100 MB as they hibernate" width="760"></a>
+<a href="assets/demo.mp4"><img src="assets/demo.gif" alt="50 forgotten Claude Code tabs eat 15.6 GB of RAM until agent-hibernate puts them to sleep and gives it back" width="760"></a>
 
 <sub>Click for the full video with sound.</sub>
 
