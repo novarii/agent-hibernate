@@ -12,7 +12,7 @@
 
 [Install](#install) · [When a session sleeps](#when-a-session-sleeps) · [Commands](#commands) · [How it works](#how-it-works) · [Limitations](#limitations)
 
-<a href="assets/demo.mp4?v=2"><img src="assets/demo.gif?v=2" alt="50 forgotten Claude Code tabs eat 15.6 GB of RAM until agent-hibernate puts them to sleep and gives it back" width="760"></a>
+<a href="assets/demo-v2.mp4"><img src="assets/demo-v2.gif" alt="50 forgotten Claude Code tabs eat 15.6 GB of RAM until agent-hibernate puts them to sleep and gives it back" width="760"></a>
 
 <sub>Click for the full video with sound.</sub>
 
